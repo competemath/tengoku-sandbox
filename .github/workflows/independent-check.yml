@@ -33,7 +33,7 @@ env:
   TENGOKU_TOPUPS: "1"
   # pinned: lean4export's commit for this tree's toolchain (v4.34.0-rc2), and nanoda's (reads export format 3.1)
   LEAN4EXPORT_COMMIT: 483e011449cce37c3f8ad5e2aae434cbb1d2e53c  # pragma: allowlist secret (a commit, not a secret)
-  NANODA_COMMIT: 3a2407216ee84a75f9e1aead6803d0578be06ae7  # pragma: allowlist secret (a commit, not a secret)
+  NANODA_COMMIT: 7aa17cf6d5aca6a298db935f5a317076db2d1e25  # pragma: allowlist secret (a commit, not a secret)
 
 jobs:
   check:
@@ -93,6 +93,7 @@ jobs:
             "permitted_axioms": ["propext", "Classical.choice", "Quot.sound", "sorryAx", "Lean.ofReduceBool", "Lean.ofReduceNat", "Lean.trustCompiler"],
             "unpermitted_axiom_hard_error": true,
             "num_threads": 4,
+            "stack_size_bytes": 268435456,
             "nat_extension": true,
             "string_extension": true,
             "print_success_message": true,
