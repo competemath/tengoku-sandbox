@@ -523,3 +523,7 @@ per-file notices are reproduced. The notices below cover the works as a whole.
 
 The Lean 4 toolchain (https://github.com/leanprover/lean4) and the other Lake packages listed in lake-manifest.json
 are dependencies fetched at build time and are not distributed in this repository.
+
+NOTICE of hasse-minkowski (registry key selftest-noticed)
+https://github.com/jayyswan/hasse-minkowski, file NOTICE at commit 47f0e9b5cba6e6354b882bc5856a11962ba61f4a
+Reproduced unchanged.
