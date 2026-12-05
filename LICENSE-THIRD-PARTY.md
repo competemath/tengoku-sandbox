@@ -41,6 +41,7 @@ The libraries under other licences:
 
 | Licence | Library | Registry keys | Upstream copyright | Files |
 |---|---|---|---|---|
+| MIT | [selftest-owner/selftest-mit](https://github.com/selftest-owner/selftest-mit) | `selftest-mit` | Copyright (c) 2026 Selftest | none yet |
 | BSD-3-Clause | [keilambda/ttfpi](https://github.com/keilambda/ttfpi) | `ttfpi` | Copyright (c) 2024, thelissimus | `data/tentative/ttfpi.jsonl` |
 | BSD-3-Clause | [Verified-zkEVM/zkLean](https://github.com/Verified-zkEVM/zkLean) | `zklean` | Copyright (c) 2026, Galois, Inc. | `data/tentative/zklean.jsonl` |
 | MIT | [a2435191/lean-logic-formalization](https://github.com/a2435191/lean-logic-formalization) | `lean-logic-formalization` | Copyright (c) 2025 William Bradley | `data/tentative/lean-logic-formalization.jsonl` |
