@@ -6,6 +6,8 @@ were not reproduced, and 3 intake libraries shipped with no licence recorded, be
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -159,6 +161,20 @@ class NoticesCheck(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("owner/listed is shipped but has no licence", out)  # its manifest is not part of the PR
 
+    def test_a_base_whose_registry_is_broken_has_the_head_judged_afresh(self):
+        self.r.git("checkout", "-q", "main")
+        self.r.write("schemas/sources.json", "{")
+        self.r.commit("a broken registry")
+        self.r.git("checkout", "-q", "-B", "pr")
+        self.r.write("schemas/sources.json", json.dumps(REGISTRY, indent=2) + "\n")
+        rc, out = self.gate({f"owner/apache@{C}": ["LICENSE", "NOTICE"]})  # every pin is new against an empty base
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("already on the base", out)
+        self.r.write("NOTICE", "Tengoku\n")
+        rc, out = self.gate({f"owner/apache@{C}": ["LICENSE", "NOTICE"]})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("owner/apache: NOTICE is not reproduced in NOTICE", out)
+
     def test_a_broken_registry_fails_with_a_message_not_a_traceback(self):
         for broken in ("{", "[]", '{"licences": {"https://github.com/o/r": 5}, "corpora": {}}', '{"licences": {}, "corpora": {"x": 1}}'):
             with self.subTest(broken):
@@ -167,6 +183,16 @@ class NoticesCheck(unittest.TestCase):
                 self.assertEqual(rc, 1, out)
                 self.assertIn("cannot be read at the PR's head", out)
                 self.assertNotIn("Traceback", out)
+
+
+class Usage(unittest.TestCase):
+    def test_without_two_revisions_it_prints_its_usage(self):
+        sys.path.insert(0, str(HERE.parent))
+        import notices_check
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(notices_check.main([]), 2)
+        self.assertIn("notices_check.py <base> <head>", out.getvalue())
 
 
 if __name__ == "__main__":

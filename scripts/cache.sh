@@ -124,7 +124,7 @@ for r in json.load(sys.stdin):
     # commit tie; order by publish time, and a timestamp tag beats a sha tag.
     when = r.get("published_at") or r.get("created_at")
     if commit: print(when, "1" if re.fullmatch(r"cache-[0-9]{8}T[0-9]{4}Z", tag) else "0", tag, commit)'
-    printf '%s' "$out" | grep -q '"tag_name"' || break
+    grep -q '"tag_name"' <<< "$out" || break
     page=$((page + 1))
     [ "$page" -le 10 ] || break
   done | sort -r
@@ -297,7 +297,7 @@ PY
     if [ -z "$sha" ]; then   # newest commit on main with a published top-up (one listing, then history order)
       names="$(gh api "repos/$REPO/releases/tags/$TOPUP_RELEASE" -q '.assets[].name' 2>/dev/null || true)"
       for c in $(git rev-list -n 50 origin/main); do
-        if printf '%s\n' "$names" | grep -qx "topup-$c.json" && printf '%s\n' "$names" | grep -qx "topup-$c.tar.zst"; then sha="$c"; break; fi
+        if grep -qx "topup-$c.json" <<< "$names" && grep -qx "topup-$c.tar.zst" <<< "$names"; then sha="$c"; break; fi
       done
       [ -n "$sha" ] || { echo "no commit on main has a published top-up; the pointer stays where it is"; rm -rf "$tmp"; exit 0; }
     fi
