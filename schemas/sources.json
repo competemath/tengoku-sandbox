@@ -220,7 +220,8 @@
     "https://github.com/schildep/verified-polygon-intersection": "MIT",
     "https://github.com/VTrelat/ZFLean": "Apache-2.0",
     "https://github.com/Verified-zkEVM/clean": "MIT",
-    "https://github.com/Verified-zkEVM/zkLean": "BSD-3-Clause"
+    "https://github.com/Verified-zkEVM/zkLean": "BSD-3-Clause",
+    "https://github.com/jayyswan/hasse-minkowski": "Apache-2.0"
   },
   "corpora": {
     "equational-theories": {
@@ -1010,6 +1011,13 @@
       "commit": "eb17e501ba5b81ab77a20df52c590533e537657e",
       "roots": [
         "zkLean"
+      ]
+    },
+    "selftest-noticed": {
+      "repo": "https://github.com/jayyswan/hasse-minkowski",
+      "commit": "47f0e9b5cba6e6354b882bc5856a11962ba61f4a",
+      "roots": [
+        "HasseMinkowski"
       ]
     }
   },
