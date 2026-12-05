@@ -139,6 +139,26 @@ jobs:
       - name: dco
         run: python3 scripts/ci/dco.py "$BASE" "$HEAD"
 
+  # The licence notices stay in step with what ships (scripts/ci/notices_check.py): a registration or an intake library brings its licence,
+  # its copyright row and any upstream NOTICE file in the same PR. Every class; it reads nothing unless the PR changes the registry, the
+  # notices or an intake manifest, and it fails only on a gap the PR introduces.
+  notices:
+    needs: classify
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: { contents: read }
+    steps:
+      - uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2
+        with: { egress-policy: audit }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ env.BASE }}", fetch-depth: 0, filter: "blob:none", persist-credentials: false }
+      - name: The PR's commits, as data (the checks are main's)
+        run: git fetch -q --no-tags --filter=blob:none origin "+$PR_REF:refs/remotes/origin/pr-head" && git cat-file -e "$HEAD^{commit}"
+      - name: notices
+        env: { GH_TOKEN: "${{ github.token }}" }   # reads the file list of a newly pinned upstream repository (public) at its commit
+        run: python3 scripts/ci/notices_check.py "$BASE" "$HEAD"
+
   # An intake PR (a factory bundle: one library's verified Lean modules) is judged by its shape, its manifest, the content lint on every
   # module and the factory's build attestation over the very bytes of the PR. Nothing of the PR runs; the queue builds the library.
   # An extend PR is the next part of a library that arrived in parts: the same checks on the part, and that it continues what is in the tree.
@@ -531,7 +551,7 @@ jobs:
           python3 scripts/ci/lint_banked.py "$BASE" "$HEAD"
 
   pr-gate:
-    needs: [classify, data-rules, credits, dco, secrets, workflows, depends, vacuity, goals, intake, scope-fix, tag, native, restructure, roots, imports, sorry-advisory, fossa, queue-recheck]
+    needs: [classify, data-rules, credits, dco, notices, secrets, workflows, depends, vacuity, goals, intake, scope-fix, tag, native, restructure, roots, imports, sorry-advisory, fossa, queue-recheck]
     # `!cancelled()`, not `always()`: a run that a newer run has cancelled (the PR was pushed to or edited again: CodeRabbit rewrites the description after its review, which is an
     # `edited` event) would still run this job, and its failure stays on the commit as the latest `pr-gate` after the newer run has passed: the PR is blocked for nothing
     if: ${{ !cancelled() }}
