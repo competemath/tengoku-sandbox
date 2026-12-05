@@ -220,7 +220,8 @@
     "https://github.com/schildep/verified-polygon-intersection": "MIT",
     "https://github.com/VTrelat/ZFLean": "Apache-2.0",
     "https://github.com/Verified-zkEVM/clean": "MIT",
-    "https://github.com/Verified-zkEVM/zkLean": "BSD-3-Clause"
+    "https://github.com/Verified-zkEVM/zkLean": "BSD-3-Clause",
+    "https://github.com/selftest-owner/selftest-mit": "MIT"
   },
   "corpora": {
     "equational-theories": {
