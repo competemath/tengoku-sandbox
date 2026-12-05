@@ -114,6 +114,12 @@ ADVICE: dict[str, tuple[str, str, str]] = {
         "fix the import the message names; after the seed moved into `Tengoku/Seed/` a library header is a single `import Tengoku`, a bundle cut earlier needs a re-cut",
     ),
     "data-rules": ("medium", "append-only, record validation and content lint", "see the step named below"),
+    "notices": (
+        "medium",
+        "what the PR newly ships brings its licence notices: a licence in `schemas/sources.json`, a copyright row in `LICENSE-THIRD-PARTY.md` "
+        "for a licence other than Apache-2.0, and any NOTICE file the upstream repository has at the pinned commit, reproduced in `NOTICE`",
+        "add what the message names in this PR (docs/openchain/licence-compliance.md); `python3 scripts/check_notices.py --upstream` checks the whole tree",
+    ),
 }
 
 
