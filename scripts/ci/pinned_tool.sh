@@ -34,5 +34,11 @@ for want in "$@"; do
   tar -xzf "$tmp/archive" -C "$tmp" "$member"
   install -m 0755 "$tmp/$member" "$dir/$name"
   rm -rf "$tmp"
-  echo "$name $version: $("$dir/$name" --version 2>&1 | head -1)"
+  # the binary's own word for its version, so the log shows what ran and a line whose version column is wrong fails here
+  said="$("$dir/$name" --version 2>&1 || true)"
+  if ! line="$(grep -F -m1 -- "$version" <<< "$said")"; then
+    echo "pinned_tool.sh: $name: the pin says $version, the binary says: $said" >&2
+    rm -f "$dir/$name"; exit 1
+  fi
+  echo "$name $version: $line"
 done

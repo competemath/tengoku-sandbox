@@ -81,10 +81,27 @@ class Fetch(unittest.TestCase):
         self.assertIn(self.sum, r.stderr)  # what it got, so a deliberate bump can be checked by hand
         self.assertFalse((self.out / "tool").exists())
 
+    def test_a_binary_that_is_not_the_version_its_pin_says_is_refused(self):
+        r = self.run_with(self.line().replace("tool  1.0", "tool  2.0"), "tool")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the pin says 2.0, the binary says: tool version 1.0", r.stderr)
+        self.assertFalse((self.out / "tool").exists())
+
     def test_a_tool_without_a_single_pin_is_refused(self):
         self.assertEqual(self.run_with(self.line(), "other").returncode, 2)
         self.assertEqual(self.run_with(self.line() + self.line(), "tool").returncode, 2)  # two lines for one tool: which one?
         self.assertEqual(self.run_with(self.line()).returncode, 2)  # no tool named
+
+    def test_the_pin_is_the_line_that_starts_with_the_tool_name(self):
+        # a comment that names the tool, and another tool whose name starts with this one's: neither is its pin
+        table = "# tool: the one wanted\n" + self.line() + self.line().replace("tool  1.0", "tool-extra  2.0")
+        r = self.run_with(table, "tool")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "tool 1.0: tool version 1.0")
+        # a name is a name, not a pattern: `to.l` would match tool's line
+        r = self.run_with(self.line(), "to.l")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("not a tool name", r.stderr)
 
     def test_only_https(self):
         r = self.run_with(self.line(url="http://example.invalid/tool.tar.gz"), "tool")
