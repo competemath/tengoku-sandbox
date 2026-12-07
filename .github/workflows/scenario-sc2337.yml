@@ -1,0 +1,14 @@
+# scenario only (never merged): a `grep -q` pipeline under pipefail, which ShellCheck 0.12.0 reports as SC2337
+name: scenario-sc2337
+on: workflow_dispatch
+permissions: {}
+jobs:
+  scenario:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: A test that a cut-off writer can fail
+        shell: bash
+        run: |
+          set -o pipefail
+          if git ls-files | grep -q '\.lean$'; then echo "has Lean files"; fi
