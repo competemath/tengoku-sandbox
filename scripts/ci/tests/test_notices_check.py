@@ -180,6 +180,46 @@ class NoticesCheck(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn(f"owner/apache: the reproduction of NOTICE in NOTICE is not the file as it is at {C}", out)
 
+    def test_an_edited_reproduction_followed_by_an_untouched_copy_fails(self):
+        # the review's case: the last block under a heading matched the base, and was the only one read
+        edited = NOTICE.replace("Apache, by its authors.", "Apache, by its authors (shortened).")
+        self.r.write("NOTICE", edited + reproduction("Apache", "apache", "Owner/Apache", C, "Apache, by its authors.\n"))
+        rc, out = self.gate(files={f"owner/apache@{C}/NOTICE": "Apache, by its authors.\n"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"owner/apache: the reproduction of NOTICE in NOTICE is not the file as it is at {C}", out)
+        self.assertIn(f"owner/apache: NOTICE at {C} is reproduced 2 times in NOTICE; keep one copy", out)
+
+    def test_an_untouched_reproduction_copied_under_its_own_heading_fails(self):
+        self.r.write("NOTICE", NOTICE + reproduction("Apache", "apache", "Owner/Apache", C, "Apache, by its authors.\n"))
+        rc, out = self.gate()  # both blocks are the base's text: nothing is read, and the copy alone fails
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"owner/apache: NOTICE at {C} is reproduced 2 times in NOTICE; keep one copy", out)
+
+    def test_a_copy_already_on_the_base_is_reported_not_failed(self):
+        self.r.git("checkout", "-q", "main")
+        self.r.write("NOTICE", NOTICE + reproduction("Apache", "apache", "Owner/Apache", C, "Apache, by its authors.\n"))
+        self.r.commit("an old copy")
+        self.r.git("checkout", "-q", "-B", "pr")
+        self.r.write(
+            "NOTICE",
+            NOTICE.replace("Tengoku\n", "Tengoku\nmore\n", 1)
+            + reproduction("Apache", "apache", "Owner/Apache", C, "Apache, by its authors.\n"),
+        )
+        rc, out = self.gate()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("already on the base, not this PR's: owner/apache: NOTICE at", out)
+
+    def test_a_key_named_twice_in_the_registry_fails(self):
+        text = json.dumps(REGISTRY, indent=2).replace(
+            '"licences": {', '"licences": {\n    "https://github.com/Owner/Listed": "Apache-2.0",', 1
+        )
+        self.r.write("schemas/sources.json", text + "\n")
+        rc, out = self.gate()
+        self.assertEqual(rc, 1, out)
+        self.assertIn(
+            "schemas/sources.json cannot be read at the PR's head: the key 'https://github.com/Owner/Listed' appears more than once", out
+        )
+
     def test_a_changed_reproduction_that_cannot_be_read_fails(self):
         self.r.write("NOTICE", NOTICE.replace("Apache, by its authors.", "Apache, by its authors (shortened)."))
         rc, out = self.gate()
@@ -226,7 +266,7 @@ class NoticesCheck(unittest.TestCase):
         self.r.write("data/intake/loose/manifest.jsonl", json.dumps({"source_url": "https://example.com/X.lean"}) + "\n")
         rc, out = self.gate()
         self.assertEqual(rc, 1, out)
-        self.assertIn("data/intake/loose/manifest.jsonl: its first record's source_url names no GitHub file at a full commit", out)
+        self.assertIn("data/intake/loose/manifest.jsonl: its first record's source_url does not name one GitHub file at a full commit", out)
 
     def test_deleting_a_manifest_is_not_a_manifest_that_pins_nothing(self):
         self.r.git("rm", "-q", "data/intake/listed/manifest.jsonl")

@@ -8,7 +8,9 @@ The rules are scripts/check_notices.py's (the same check, run by hand over the w
 - every repository the PR newly pins (a new corpus, a corpus moved to another commit, a new intake library) that has a
   NOTICE file at that commit has it reproduced in NOTICE under a heading that names that commit (asked of GitHub;
   GH_TOKEN), and no reproduction is taken out of NOTICE while its repository is still registered;
-- every reproduction the PR adds or changes is the upstream file's text at the commit its heading names;
+- every reproduction the PR adds or changes is the upstream file's text at the commit its heading names, each block judged
+  on its own, and NOTICE reproduces each file once (one heading, one block);
+- schemas/sources.json names each key once (a JSON reader keeps the last of two and drops the first unseen);
 - what these rules cannot check (a corpus that is not a GitHub repository or not pinned to a full commit id, an intake
   manifest that pins no GitHub commit) fails instead of passing unread.
 Only what the PR introduces fails: a gap already on the base is printed, not failed (it is not this PR's to fix). A PR
@@ -17,11 +19,11 @@ that changes none of schemas/sources.json, LICENSE-THIRD-PARTY.md, NOTICE and da
 Regression (2026-12-05): registrations had added 46 MIT libraries with no copyright line and 19 repositories whose NOTICE
 files were not reproduced, and 3 intake libraries shipped with no licence recorded, because no check compared them.
 Review of the first version (2026-12-07): a bumped pin passed with a reproduction taken at the old commit, and a corpus
-pinned to anything but a full commit id was skipped without a word."""
+pinned to anything but a full commit id was skipped without a word. Review of those fixes: an edited reproduction followed
+by an untouched copy under the same heading passed, because only the last block under a heading was read."""
 
 from __future__ import annotations
 
-import json
 import re
 import sys
 from pathlib import Path
@@ -43,7 +45,7 @@ def text(rev: str, path: str) -> str:
 def registry(rev: str) -> dict:
     """schemas/sources.json at `rev`: its `licences` and `corpora`, each checked for the shape the rules read."""
     raw = blob(rev, "schemas/sources.json")
-    r = json.loads(raw) if raw is not None else {}
+    r = cn.strict_json(raw) if raw is not None else {}
     if not isinstance(r, dict):
         raise ValueError("not a JSON object")
     licences, corpora = r.get("licences", {}), r.get("corpora", {})
@@ -84,8 +86,12 @@ def check(base: str, head: str, list_root=cn.gh_root, read_file=cn.gh_file) -> t
     third = {rev: text(rev, "LICENSE-THIRD-PARTY.md") for rev in (base, head)}
     notice = {rev: text(rev, "NOTICE") for rev in (base, head)}
 
-    before = cn.unchecked(old, lines[base]) + cn.unlicensed(old, firsts[base]) + cn.missing_rows(old, third[base])
-    after = cn.unchecked(new, lines[head]) + cn.unlicensed(new, firsts[head]) + cn.missing_rows(new, third[head])
+    before = (
+        cn.unchecked(old, lines[base]) + cn.unlicensed(old, firsts[base]) + cn.missing_rows(old, third[base]) + cn.duplicated(notice[base])
+    )
+    after = (
+        cn.unchecked(new, lines[head]) + cn.unlicensed(new, firsts[head]) + cn.missing_rows(new, third[head]) + cn.duplicated(notice[head])
+    )
     problems = [p for p in after if p not in before]
     known = [p for p in before if p in after]
 
