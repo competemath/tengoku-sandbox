@@ -6,13 +6,18 @@ The rules are scripts/check_notices.py's (the same check, run by hand over the w
 - every library under a licence other than Apache-2.0 has its copyright row in LICENSE-THIRD-PARTY.md section 2, and its
   licence text in section 5;
 - every repository the PR newly pins (a new corpus, a corpus moved to another commit, a new intake library) that has a
-  NOTICE file at that commit has it reproduced in NOTICE (asked of GitHub; GH_TOKEN), and no reproduction is taken out
-  of NOTICE while its repository is still registered.
+  NOTICE file at that commit has it reproduced in NOTICE under a heading that names that commit (asked of GitHub;
+  GH_TOKEN), and no reproduction is taken out of NOTICE while its repository is still registered;
+- every reproduction the PR adds or changes is the upstream file's text at the commit its heading names;
+- what these rules cannot check (a corpus that is not a GitHub repository or not pinned to a full commit id, an intake
+  manifest that pins no GitHub commit) fails instead of passing unread.
 Only what the PR introduces fails: a gap already on the base is printed, not failed (it is not this PR's to fix). A PR
 that changes none of schemas/sources.json, LICENSE-THIRD-PARTY.md, NOTICE and data/intake/*/manifest.jsonl is not read.
 
 Regression (2026-12-05): registrations had added 46 MIT libraries with no copyright line and 19 repositories whose NOTICE
-files were not reproduced, and 3 intake libraries shipped with no licence recorded, because no check compared them."""
+files were not reproduced, and 3 intake libraries shipped with no licence recorded, because no check compared them.
+Review of the first version (2026-12-07): a bumped pin passed with a reproduction taken at the old commit, and a corpus
+pinned to anything but a full commit id was skipped without a word."""
 
 from __future__ import annotations
 
@@ -28,8 +33,6 @@ import check_notices as cn  # noqa: E402
 
 WATCHED = {"schemas/sources.json", "LICENSE-THIRD-PARTY.md", "NOTICE"}
 MANIFEST = re.compile(r"data/intake/[^/]+/manifest\.jsonl")
-# The line NOTICE heads each reproduced upstream NOTICE file with (see NOTICE)
-REPRODUCED = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+), file (\S+) at commit ([0-9a-f]{40})$", re.M | re.I)
 
 
 def text(rev: str, path: str) -> str:
@@ -51,12 +54,13 @@ def registry(rev: str) -> dict:
     return {"licences": licences, "corpora": corpora}
 
 
-def first_line(rev: str, path: str) -> str:
+def first_line(rev: str, path: str) -> str | None:
+    """The first line of a file at `rev`; None when the file is not there."""
     b = blob(rev, path)
-    return b.split(b"\n", 1)[0].decode("utf-8", "replace") if b else ""
+    return None if b is None else b.split(b"\n", 1)[0].decode("utf-8", "replace")
 
 
-def check(base: str, head: str, list_root=cn.gh_root) -> tuple[list[str], list[str]]:
+def check(base: str, head: str, list_root=cn.gh_root, read_file=cn.gh_file) -> tuple[list[str], list[str]]:
     """(the gaps this PR introduces, the gaps already on the base)."""
     changed = {p for _, p in changed_files(base, head)}
     manifests = sorted(p for p in changed if MANIFEST.fullmatch(p))
@@ -74,17 +78,19 @@ def check(base: str, head: str, list_root=cn.gh_root) -> tuple[list[str], list[s
     if {cn.slug(u) for u in old["licences"]} - {cn.slug(u) for u in new["licences"]} - {None}:
         listed = run("ls-tree", "-r", "--name-only", head, "--", "data/intake/").splitlines()
         manifests = sorted({*manifests, *(p for p in listed if MANIFEST.fullmatch(p))})
-    firsts = {rev: [first_line(rev, p) for p in manifests] for rev in (base, head)}
+    # path -> first line, for the manifests that exist at each side (a manifest the PR deletes is not there at the head)
+    lines = {rev: {p: line for p in manifests if (line := first_line(rev, p)) is not None} for rev in (base, head)}
+    firsts = {rev: list(lines[rev].values()) for rev in (base, head)}
     third = {rev: text(rev, "LICENSE-THIRD-PARTY.md") for rev in (base, head)}
     notice = {rev: text(rev, "NOTICE") for rev in (base, head)}
 
-    before = cn.unlicensed(old, firsts[base]) + cn.missing_rows(old, third[base])
-    after = cn.unlicensed(new, firsts[head]) + cn.missing_rows(new, third[head])
+    before = cn.unchecked(old, lines[base]) + cn.unlicensed(old, firsts[base]) + cn.missing_rows(old, third[base])
+    after = cn.unchecked(new, lines[head]) + cn.unlicensed(new, firsts[head]) + cn.missing_rows(new, third[head])
     problems = [p for p in after if p not in before]
     known = [p for p in before if p in after]
 
-    # The NOTICE files of what the PR newly pins, at the pinned commit.
-    found: dict[str, list[str]] = {}
+    # The NOTICE files of what the PR newly pins, at the pinned commit; each must be reproduced under that commit.
+    found: dict[tuple[str, str | None], list[str]] = {}
     for s, commit in sorted(cn.pinned(new, firsts[head]) - cn.pinned(old, firsts[base])):
         names = list_root(s, commit)
         if names is None:
@@ -92,15 +98,17 @@ def check(base: str, head: str, list_root=cn.gh_root) -> tuple[list[str], list[s
             continue
         hits = [n for n in names if cn.is_notice(n)]
         if hits:
-            found[s] = hits
+            found[(s, commit)] = hits
     problems += cn.missing_notices(found, notice[head])
+    # Every reproduction the PR adds or changes is the upstream file as it is at the commit its heading names.
+    problems += cn.altered(notice[base], notice[head], read_file)
 
-    # A reproduction taken out of NOTICE while its repository is still registered.
+    # A reproduction taken out of NOTICE while its repository is still registered (re-taking it at another commit is not).
     registered = {cn.slug(u) for u in new["licences"]}
-    kept = {m.group(0).lower() for m in REPRODUCED.finditer(notice[head])}
-    for m in REPRODUCED.finditer(notice[base]):
-        if m.group(0).lower() not in kept and m.group(1).lower() in registered:
-            problems.append(f"NOTICE no longer reproduces {m.group(1)}'s {m.group(2)}, and {m.group(1).lower()} is still registered")
+    kept = {(r, f.lower()) for r, f, _ in cn.reproductions(notice[head])}
+    for r, f, _ in sorted(cn.reproductions(notice[base])):
+        if (r, f.lower()) not in kept and r in registered:
+            problems.append(f"NOTICE no longer reproduces {r}'s {f}, and {r} is still registered")
     return problems, known
 
 

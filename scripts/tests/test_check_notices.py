@@ -127,13 +127,28 @@ class Notices(unittest.TestCase):
         found, unreadable = cn.upstream(REGISTRY, list_root, cn.first_lines(self.intake))
         self.assertEqual(asked["owner/apache"], "c" * 40)
         self.assertIsNone(asked["owner/listed"])
-        self.assertEqual(found, {"owner/apache": ["NOTICE"]})
+        self.assertEqual(found, {("owner/apache", "c" * 40): ["NOTICE"]})
         self.assertEqual(len(unreadable), 1)
 
     def test_a_notice_is_found_only_by_its_reproduction_header(self):
-        found = {"owner/apache": ["NOTICE"], "owner/other": ["NOTICE.md"]}
+        found = {("owner/apache", "c" * 40): ["NOTICE"], ("owner/other", None): ["NOTICE.md"]}
         notice = "NOTICE of apache (registry key apache)\nhttps://github.com/Owner/Apache, file NOTICE at commit " + "c" * 40
         self.assertEqual(cn.missing_notices(found, notice), ["owner/other: NOTICE.md is not reproduced in NOTICE"])
+
+    def test_a_pinned_repository_needs_its_reproduction_at_the_pinned_commit(self):
+        # review of the first version: the heading was matched up to "at commit", so a reproduction at an old commit passed
+        notice = "https://github.com/Owner/Apache, file notice at commit " + "c" * 40
+        self.assertEqual(cn.missing_notices({("owner/apache", "c" * 40): ["NOTICE"]}, notice), [])  # the file name in any case
+        self.assertEqual(
+            cn.missing_notices({("owner/apache", "d" * 40): ["NOTICE"]}, notice),
+            [
+                f"owner/apache: NOTICE at {'d' * 40} is not reproduced in NOTICE (NOTICE has it at {'c' * 40}: reproduce it as it is at {'d' * 40})"
+            ],
+        )
+        self.assertEqual(
+            cn.missing_notices({("owner/apache", "d" * 40): ["NOTICE"]}, "Tengoku\n"),
+            [f"owner/apache: NOTICE at {'d' * 40} is not reproduced in NOTICE"],
+        )
 
     def test_only_notice_files_count(self):
         found, _ = cn.upstream(
@@ -141,7 +156,7 @@ class Notices(unittest.TestCase):
             lambda s, c: ["NOTICE.md", "NOTICES", "notice", "NOTICEBOARD.lean", "NOTICE.extra.yml", "LICENSE"],
             [],
         )
-        self.assertEqual(found, {"o/r": ["NOTICE.md", "notice"]})
+        self.assertEqual(found, {("o/r", None): ["NOTICE.md", "notice"]})
 
     def test_a_manifest_that_is_not_a_pin_is_ignored(self):
         good = json.dumps({"source_url": "https://github.com/O/R/blob/" + "a" * 40 + "/X.lean"})
@@ -159,6 +174,152 @@ class Notices(unittest.TestCase):
         registry = {"licences": {}, "corpora": {"x": {"repo": "https://github.com/o/r", "commit": "main", "roots": ["X"]}}}
         self.assertEqual(cn.pinned(registry, []), set())
 
+    def test_an_upper_case_commit_is_a_pin_in_lower_case(self):
+        registry = {"licences": {}, "corpora": {"x": {"repo": "https://github.com/o/r", "commit": "C" * 40, "roots": ["X"]}}}
+        self.assertEqual(cn.pinned(registry, []), {("o/r", "c" * 40)})
+
+
+SEP = "=" * 80
+
+
+def block(repo: str, commit: str, body: str, file: str = "NOTICE") -> str:
+    return f"{SEP}\nNOTICE of x (registry key x)\nhttps://github.com/{repo}, file {file} at commit {commit}\nReproduced unchanged.\n{SEP}\n\n{body}\n"
+
+
+class Reproductions(unittest.TestCase):
+    """NOTICE's reproductions, read back: the heading's (repository, file, commit) and the text under it."""
+
+    NOTICE = (
+        "Tengoku\n\nintro\n\n"
+        + block("O/A", "a" * 40, "A\n=\n\nby A, with a heading of its own")
+        + block("o/b", "b" * 40, "B", "NOTICE.md")
+    )
+
+    def test_each_reproduction_is_read_with_its_text(self):
+        got = cn.reproductions(self.NOTICE)
+        self.assertEqual(set(got), {("o/a", "NOTICE", "a" * 40), ("o/b", "NOTICE.md", "b" * 40)})
+        self.assertEqual(got[("o/a", "NOTICE", "a" * 40)].strip(), "A\n=\n\nby A, with a heading of its own")  # its own "=" line stays
+        self.assertEqual(got[("o/b", "NOTICE.md", "b" * 40)].strip(), "B")  # the last one runs to the end of the file
+
+    def test_a_heading_with_no_text_under_it_reads_as_empty(self):
+        self.assertEqual(cn.reproductions("https://github.com/o/a, file NOTICE at commit " + "a" * 40), {("o/a", "NOTICE", "a" * 40): ""})
+
+    def test_line_endings_trailing_spaces_and_blank_edges_do_not_count(self):
+        self.assertTrue(cn.same_text("\n\nA  \r\nB\n\n", "A\nB"))
+        self.assertFalse(cn.same_text("A\nB", "A\n\nB"))
+        self.assertFalse(cn.same_text("A", "a"))
+
+    def test_only_new_or_changed_reproductions_are_read_and_each_is_compared(self):
+        read = []
+
+        def fetch(s, commit, name):
+            read.append((s, commit, name))
+            return {"o/a": "A\n=\n\nby A, with a heading of its own\n", "o/b": "B, as upstream has it"}.get(s)
+
+        self.assertEqual(cn.altered(self.NOTICE, self.NOTICE, fetch), [])
+        self.assertEqual(read, [])  # nothing changed, nothing read
+        self.assertEqual(
+            cn.altered("", self.NOTICE, fetch), [f"o/b: the reproduction of NOTICE.md in NOTICE is not the file as it is at {'b' * 40}"]
+        )
+        self.assertEqual(sorted(read), [("o/a", "a" * 40, "NOTICE"), ("o/b", "b" * 40, "NOTICE.md")])  # the name as written
+
+    def test_a_reproduction_that_cannot_be_read_is_reported(self):
+        self.assertEqual(
+            cn.altered("", block("o/a", "a" * 40, "A"), lambda *a: None),
+            [f"o/a: NOTICE cannot be read on GitHub at {'a' * 40}, so its reproduction in NOTICE cannot be compared"],
+        )
+
+    def test_every_reproduction_in_the_repository_is_headed_at_a_pinned_commit(self):
+        registry = json.loads((ROOT / "schemas/sources.json").read_text(encoding="utf-8"))
+        pins = cn.pinned(registry)
+        for s, _name, commit in cn.reproductions((ROOT / "NOTICE").read_text(encoding="utf-8")):
+            pinned_at = {c for r, c in pins if r == s}
+            if pinned_at:  # a repository registered at no commit yet may be reproduced at any
+                self.assertIn(commit, pinned_at, s)
+
+
+class Unchecked(unittest.TestCase):
+    """What the rules cannot check is reported, never passed over: the review of the first version found a corpus pinned
+    to anything but a full commit id left out of the licence and NOTICE checks without a word."""
+
+    def corpus(self, repo, commit):
+        return {"licences": {}, "corpora": {"x": {"repo": repo, "commit": commit, "roots": ["X"]}}}
+
+    def test_a_corpus_not_pinned_to_a_full_commit_is_reported(self):
+        for commit in ("main", "v1.0", "c" * 12, "", "g" * 40):
+            with self.subTest(commit=commit):
+                self.assertEqual(
+                    cn.unchecked(self.corpus("https://github.com/o/r", commit), {}),
+                    [f"corpus x: commit {commit!r} is not a full 40-character commit id, so its licence and NOTICE cannot be checked"],
+                )
+
+    def test_a_full_commit_in_either_case_is_not(self):
+        for commit in ("c" * 40, "C" * 40):
+            self.assertEqual(cn.unchecked(self.corpus("https://github.com/o/r", commit), {}), [])
+
+    def test_a_corpus_that_is_not_a_github_repository_is_reported(self):
+        self.assertEqual(
+            cn.unchecked(self.corpus("https://gitlab.com/o/r", "c" * 40), {}),
+            ["corpus x: 'https://gitlab.com/o/r' is not a GitHub repository URL, so its licence and NOTICE cannot be checked"],
+        )
+
+    def test_an_intake_manifest_that_pins_nothing_is_reported_by_its_path(self):
+        good = json.dumps({"source_url": "https://github.com/O/R/blob/" + "a" * 40 + "/X.lean"})
+        manifests = {"data/intake/good/manifest.jsonl": good, "data/intake/bad/manifest.jsonl": "", "data/intake/odd/manifest.jsonl": "{"}
+        self.assertEqual(
+            cn.unchecked({"licences": {}, "corpora": {}}, manifests),
+            [
+                f"data/intake/{lib}/manifest.jsonl: its first record's source_url names no GitHub file at a full commit, so the library's licence and NOTICE cannot be checked"
+                for lib in ("bad", "odd")
+            ],
+        )
+
+    def test_manifests_are_found_by_their_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "lib").mkdir()
+            (Path(tmp) / "lib/manifest.jsonl").write_text("first\nsecond\n", encoding="utf-8")
+            self.assertEqual(cn.manifest_firsts(Path(tmp)), {"data/intake/lib/manifest.jsonl": "first\n"})
+            self.assertEqual(cn.first_lines(Path(tmp)), ["first\n"])
+
+    def test_the_repository_itself_has_nothing_unchecked(self):
+        registry = json.loads((ROOT / "schemas/sources.json").read_text(encoding="utf-8"))
+        self.assertEqual(cn.unchecked(registry), [])
+
+
+class GitHub(unittest.TestCase):
+    """gh_root and gh_file: what they ask `gh` for, and None when it cannot answer."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = Path(tmp.name) / "asked"
+        gh = Path(tmp.name) / "gh"
+        # answers for o/r only; records every call
+        gh.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{self.log}"\n'
+            'case "$*" in *repos/o/r/contents/NOTICE*) printf "the text\\n";; *repos/o/r/contents/*) printf "LICENSE\\nNOTICE\\n";; *) exit 1;; esac\n'
+        )
+        gh.chmod(0o755)
+        path = mock.patch.dict("os.environ", {"PATH": f"{tmp.name}:{__import__('os').environ['PATH']}"})
+        path.start()
+        self.addCleanup(path.stop)
+
+    def test_the_root_is_listed_at_the_commit_and_a_missing_repository_is_none(self):
+        self.assertEqual(cn.gh_root("o/r", "c" * 40), ["LICENSE", "NOTICE"])
+        self.assertEqual(cn.gh_root("o/r", None), ["LICENSE", "NOTICE"])
+        self.assertIsNone(cn.gh_root("o/gone", "c" * 40))
+        asked = self.log.read_text().splitlines()
+        self.assertIn("api repos/o/r/contents/?ref=" + "c" * 40 + " --jq .[].name", asked)
+        self.assertIn("api repos/o/r/contents/ --jq .[].name", asked)
+
+    def test_a_file_is_read_raw_at_the_commit_and_a_missing_one_is_none(self):
+        self.assertEqual(cn.gh_file("o/r", "c" * 40, "NOTICE"), "the text\n")
+        self.assertIsNone(cn.gh_file("o/gone", "c" * 40, "NOTICE"))
+        self.assertIn(
+            "api -H Accept: application/vnd.github.raw repos/o/r/contents/NOTICE?ref=" + "c" * 40, self.log.read_text().splitlines()
+        )
+
 
 class Command(unittest.TestCase):
     """main(): what `python3 scripts/check_notices.py [--upstream]` prints and returns."""
@@ -171,12 +332,13 @@ class Command(unittest.TestCase):
         (self.root / "NOTICE").write_text("Tengoku\n", encoding="utf-8")
         self.addCleanup(self.tmp.cleanup)
 
-    def run_main(self, registry, argv, upstream=None):
+    def run_main(self, registry, argv, upstream=None, files=None):
         (self.root / "schemas/sources.json").write_text(json.dumps(registry), encoding="utf-8")
-        with mock.patch.object(cn, "ROOT", self.root), mock.patch.object(cn, "first_lines", lambda *a, **k: []):
+        with mock.patch.object(cn, "ROOT", self.root), mock.patch.object(cn, "manifest_firsts", lambda *a, **k: {}):
             with mock.patch.object(cn, "upstream", upstream or (lambda registry: ({}, []))):
-                with contextlib.redirect_stdout(io.StringIO()) as out:
-                    rc = cn.main(argv)
+                with mock.patch.object(cn, "gh_file", lambda s, commit, name: (files or {}).get((s, commit, name))):
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        rc = cn.main(argv)
         return rc, out.getvalue()
 
     def test_a_tree_in_step_passes(self):
@@ -193,10 +355,32 @@ class Command(unittest.TestCase):
 
     def test_upstream_adds_the_notice_files_and_the_unreadable_repositories(self):
         listed = {"licences": {"https://github.com/owner/listed": "MIT"}, "corpora": {}}
-        rc, out = self.run_main(listed, ["--upstream"], lambda registry: ({"owner/listed": ["NOTICE"]}, ["owner/gone: not readable"]))
+        rc, out = self.run_main(
+            listed, ["--upstream"], lambda registry: ({("owner/listed", None): ["NOTICE"]}, ["owner/gone: not readable"])
+        )
         self.assertEqual(rc, 1, out)
         self.assertIn("warning: owner/gone: not readable", out)
         self.assertIn("owner/listed: NOTICE is not reproduced in NOTICE", out)
+
+    def test_upstream_compares_every_reproduction_with_the_file_at_its_commit(self):
+        listed = {"licences": {"https://github.com/owner/listed": "MIT"}, "corpora": {}}
+        (self.root / "NOTICE").write_text("Tengoku\n\n" + block("Owner/Listed", "c" * 40, "Listed, by A"), encoding="utf-8")
+        found = {("owner/listed", None): ["NOTICE"]}
+        rc, out = self.run_main(
+            listed, ["--upstream"], lambda registry: (found, []), {("owner/listed", "c" * 40, "NOTICE"): "Listed, by A\n"}
+        )
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_main(
+            listed, ["--upstream"], lambda registry: (found, []), {("owner/listed", "c" * 40, "NOTICE"): "Listed, by B\n"}
+        )
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"owner/listed: the reproduction of NOTICE in NOTICE is not the file as it is at {'c' * 40}", out)
+
+    def test_what_cannot_be_checked_fails_the_command(self):
+        loose = {"licences": {}, "corpora": {"x": {"repo": "https://github.com/o/r", "commit": "main", "roots": ["X"]}}}
+        rc, out = self.run_main(loose, [])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("corpus x: commit 'main' is not a full 40-character commit id", out)
 
     def test_the_command_passes_on_the_repository(self):
         done = subprocess.run([sys.executable, str(ROOT / "scripts/check_notices.py")], capture_output=True, text=True, check=False)

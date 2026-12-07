@@ -71,5 +71,48 @@ class Advisory(unittest.TestCase):
         self.assertEqual(gs.advisory([]), "")
 
 
+class FailedSteps(unittest.TestCase):
+    """A job can run a check after an earlier one failed (credits, then notices): the comment names every failed step and
+    gives each its own advice. Review of the first version: only the first failed step was described."""
+
+    BOTH = [
+        {
+            "name": "credits",
+            "conclusion": "failure",
+            "databaseId": 6,
+            "steps": [
+                {"name": "The PR's commits, as data (the checks are main's)", "conclusion": "success"},
+                {"name": "credits", "conclusion": "failure"},
+                {"name": "notices", "conclusion": "failure"},
+            ],
+        }
+    ]
+
+    def test_every_failed_step_is_named_with_its_own_advice(self):
+        with mock.patch.object(gs, "excerpt", return_value="credits said\nnotices said"):
+            body, failed = gs.render(self.BOTH)
+        self.assertTrue(failed)
+        self.assertIn("**credits** → steps *credits*, *notices*", body)
+        for step in ("credits", "notices"):
+            self.assertIn(f"Checks (*{step}*): {gs.ADVICE[step][1]}.", body)
+            self.assertIn(f"**What to do (*{step}*):** {gs.ADVICE[step][2]}.", body)
+            self.assertIn(f"This check (*{step}*) reasons about", body)
+        self.assertEqual(body.count("```"), 2)  # the job's excerpt, once
+
+    def test_one_failed_step_reads_as_before(self):
+        with mock.patch.object(gs, "excerpt", return_value="credits said"):
+            body, _ = gs.render(FAILED)
+        self.assertIn("**credits** → step *credits*", body)
+        self.assertIn(f"Checks: {gs.ADVICE['credits'][1]}.", body)
+        self.assertIn(f"**What to do:** {gs.ADVICE['credits'][2]}.", body)
+        self.assertNotIn("(*credits*)", body)
+
+    def test_a_failed_job_with_no_failed_step_is_still_described(self):
+        with mock.patch.object(gs, "excerpt", return_value=""):
+            body, _ = gs.render([{"name": "mystery", "conclusion": "failure", "databaseId": 7, "steps": []}])
+        self.assertIn("**mystery** → step *?*", body)
+        self.assertIn("Checks: see the job log.", body)
+
+
 if __name__ == "__main__":
     unittest.main()
