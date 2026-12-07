@@ -117,7 +117,8 @@ ADVICE: dict[str, tuple[str, str, str]] = {
     "notices": (
         "medium",
         "what the PR newly ships brings its licence notices: a licence in `schemas/sources.json`, a copyright row in `LICENSE-THIRD-PARTY.md` "
-        "for a licence other than Apache-2.0, and any NOTICE file the upstream repository has at the pinned commit, reproduced in `NOTICE`",
+        "for a licence other than Apache-2.0, and any NOTICE file the upstream repository has at the pinned commit, reproduced in `NOTICE` "
+        "under a heading that names that commit and with the file's text as it is there; a corpus pinned to anything but a full commit id fails",
         "add what the message names in this PR (docs/openchain/licence-compliance.md); `python3 scripts/check_notices.py --upstream` checks the whole tree",
     ),
 }
@@ -198,22 +199,27 @@ def issue_link(job: str, step: str, text: str) -> str:
 
 
 def failed_section(j: dict) -> list[str]:
-    """The comment's lines for one failed job: its step, what the check looks for, what it said (fenced), what to do."""
+    """The comment's lines for one failed job: each failed step (a job can run a check after an earlier one failed, so
+    one push shows both verdicts), what it looks for, what the job said (fenced), what to do."""
     out: list[str] = []
-    steps = [s["name"] for s in j.get("steps", []) if s.get("conclusion") == "failure"]
-    step = steps[0] if steps else "?"
-    key = step if step in ADVICE else j["name"]
-    fragility, checks, todo = ADVICE.get(key, ("medium", "see the job log", "open the run and read the failing step"))
+    steps = [s["name"] for s in j.get("steps", []) if s.get("conclusion") == "failure"] or ["?"]
     text = excerpt(j["databaseId"])
-    out += [f"**{j['name']}** → step *{step}*", "", f"Checks: {checks}.", ""]
+    advice = []
+    for step in steps:
+        key = step if step in ADVICE else j["name"]
+        advice.append((step, key, *ADVICE.get(key, ("medium", "see the job log", "open the run and read the failing step"))))
+    several = len(advice) > 1
+    out += [f"**{j['name']}** → step{'s' if several else ''} {', '.join(f'*{s}*' for s in steps)}", ""]
+    out += [f"Checks{f' (*{step}*)' if several else ''}: {checks}." for step, _, _, checks, _ in advice] + [""]
     if text:
         out += ["```text", fenced(text), "```", ""]
-    out += [f"**What to do:** {todo}.", ""]
-    if fragility in ("high", "medium"):
-        out += [
-            f"This check reasons about {'paths' if key == 'classify' else 'text patterns or other services'} and can be wrong. If your change is right and the check is not: **[Report a gate bug]({issue_link(j['name'], step, text)})** — a maintainer looks at every one.",
-            "",
-        ]
+    out += [f"**What to do{f' (*{step}*)' if several else ''}:** {todo}." for step, _, _, _, todo in advice] + [""]
+    for step, key, fragility, _, _ in advice:
+        if fragility in ("high", "medium"):
+            out += [
+                f"This check{f' (*{step}*)' if several else ''} reasons about {'paths' if key == 'classify' else 'text patterns or other services'} and can be wrong. If your change is right and the check is not: **[Report a gate bug]({issue_link(j['name'], step, text)})** — a maintainer looks at every one.",
+                "",
+            ]
     return out
 
 

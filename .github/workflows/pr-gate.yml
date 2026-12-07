@@ -104,6 +104,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: "${{ env.BASE }}", fetch-depth: 0, filter: "blob:none", persist-credentials: false }
       - name: The PR's commits, as data (the checks are main's)
+        id: fetch
         run: git fetch -q --no-tags --filter=blob:none origin "+$PR_REF:refs/remotes/origin/pr-head" && git cat-file -e "$HEAD^{commit}"
       - name: credits
         run: python3 scripts/ci/credits.py "$BASE" "$HEAD" ${{ needs.classify.outputs.class == 'promotion' && '--promotion' || '' }} ${{ needs.classify.outputs.class == 'restructure' && '--restructure' || '' }} ${{ needs.classify.outputs.class == 'roots' && '--roots' || '' }}
@@ -112,8 +113,11 @@ jobs:
       # the registry, the notices or an intake manifest, and fails only on a gap the PR introduces. A step of this job rather than a job of
       # its own: it runs for every class like credits and reads the same checkout, and each new checkout in a pull_request_target workflow
       # is one more SonarQube Cloud finding (githubactions:S7631). gate_summary.py gives a failure here the advice keyed on the step's name.
+      # It runs when credits has failed too, so one push shows both verdicts (the job fails either way); not when the PR's commits could
+      # not be fetched (nothing to read), and not on a cancelled run.
       - name: notices
-        env: { GH_TOKEN: "${{ github.token }}" }   # reads the file list of a newly pinned upstream repository (public) at its commit
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        env: { GH_TOKEN: "${{ github.token }}" }   # reads the file list of a newly pinned upstream repository (public) at its commit, and its NOTICE files
         run: python3 scripts/ci/notices_check.py "$BASE" "$HEAD"
 
   # GOALS.md: its shape, real references, and the AI reviewer writing only Suggestions (docs/goals.md).
