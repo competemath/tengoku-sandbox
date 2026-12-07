@@ -9,6 +9,7 @@
 #   scripts/cache.sh pack <dir>       # only pack .lake/build into <dir> (the parts and a `commit` file): no network,
 #                                     # no token (the build job, which compiles, stops here)
 #   scripts/cache.sh publish <dir>    # publish packed parts for the commit named in <dir>/commit (the publish job)
+#   scripts/cache.sh prune            # delete all but the newest 5 caches (publish does it); a cache a source release names stays
 #
 # A cache is a release tagged `cache-<UTC stamp>` (cache-20260915T0300Z); the
 # commit it was built from is the first line of its notes (`commit=<sha>`).
@@ -108,26 +109,40 @@ verify_parts() {
   echo "attestations verified"
 }
 
-# Every published cache, newest first: "<published_at> <stamped?> <tag> <commit>" per line.
+# Every published cache of $1 (default: $SRC), newest first: "<published_at> <stamped?> <tag> <commit>" per line. With a second
+# argument `kept`, a fifth field: "kept" when a source release names the cache (release.yml adds a line kept-for=<tag> to its
+# notes), "-" otherwise.
 list_caches() {
-  local page=1 out
+  local repo="${1:-$SRC}" kept="${2:-}" page=1 out
   while :; do
-    out="$(api "repos/$SRC/releases?per_page=100&page=$page")"
+    out="$(api "repos/$repo/releases?per_page=100&page=$page")"
     printf '%s' "$out" | python3 -c '
 import json, re, sys
 for r in json.load(sys.stdin):
     tag = r.get("tag_name", "")
     if not tag.startswith("cache-"): continue
-    m = re.search(r"^commit=([0-9a-f]{40})", r.get("body") or "", re.M)
+    body = r.get("body") or ""
+    m = re.search(r"^commit=([0-9a-f]{40})", body, re.M)
     commit = m.group(1) if m else (tag[6:] if re.fullmatch(r"cache-[0-9a-f]{40}", tag) else "")
     # GitHub sets created_at to the COMMIT date, so two caches of one
     # commit tie; order by publish time, and a timestamp tag beats a sha tag.
     when = r.get("published_at") or r.get("created_at")
-    if commit: print(when, "1" if re.fullmatch(r"cache-[0-9]{8}T[0-9]{4}Z", tag) else "0", tag, commit)'
+    row = [when, "1" if re.fullmatch(r"cache-[0-9]{8}T[0-9]{4}Z", tag) else "0", tag, commit]
+    if sys.argv[1] == "kept": row.append("kept" if re.search(r"^kept-for=\S", body, re.M) else "-")
+    if commit: print(*row)' "$kept"
     grep -q '"tag_name"' <<< "$out" || break
     page=$((page + 1))
     [ "$page" -le 10 ] || break
   done | sort -r
+}
+
+# Delete all but the newest TENGOKU_CACHE_KEEP (5) caches of $REPO, with their delta stores: each is gigabytes, and `get` only ever
+# needs a recent one (Lake rebuilds the difference). A cache that a source release names is never deleted and does not count: the
+# release's cache manifest points at it, so it must outlive the nightly ones (docs/releases.md).
+prune_caches() {
+  local keep="${TENGOKU_CACHE_KEEP:-5}" old
+  list_caches "$REPO" kept | awk '$5 != "kept"' | tail -n +"$((keep + 1))" | awk '{print $3}' \
+    | while read -r old; do [[ -n "$old" ]] && gh release delete "$old" -R "$REPO" --yes --cleanup-tag && echo "pruned $old" && { gh release delete "lake-deltas-$old" -R "$REPO" --yes --cleanup-tag 2>/dev/null && echo "pruned lake-deltas-$old" || true; }; done || true
 }
 
 # Download every part of one cache release into $2.
@@ -214,11 +229,11 @@ PY
     fi
     gh release view cache-latest -R "$REPO" >/dev/null 2>&1 || gh release create cache-latest -R "$REPO" --title "newest cache (pointer)" --notes "cache-latest.json names the newest cache release. Updated by every publish." >/dev/null
     gh release upload cache-latest "$tmp/cache-latest.json" -R "$REPO" --clobber >/dev/null && echo "pointer cache-latest.json → $tag"
-    # Keep the newest KEEP caches; each is gigabytes and `get` only ever needs
-    # a recent one (Lake rebuilds the difference).
-    KEEP="${TENGOKU_CACHE_KEEP:-5}"
-    list_caches | tail -n +"$((KEEP + 1))" | awk '{print $3}' \
-      | while read -r old; do [[ -n "$old" ]] && gh release delete "$old" -R "$REPO" --yes --cleanup-tag && echo "pruned $old" && { gh release delete "lake-deltas-$old" -R "$REPO" --yes --cleanup-tag 2>/dev/null && echo "pruned lake-deltas-$old" || true; }; done || true
+    prune_caches
+    ;;
+  prune)
+    need gh
+    prune_caches
     ;;
   latest)
     if [ "$TOPUPS" = 1 ]; then
@@ -343,5 +358,5 @@ PY
     for f in .lake/.topup-store/topup-*; do [ -e "$f" ] || continue; case "$f" in *"topup-${2:-none}."*) ;; *) rm -f "$f" ;; esac; done
     ;;
   *)
-    echo "usage: $0 get [<commit>] | latest | latest-tag | put | topup-make <tip> <dir> | topup-put <dir> | topup-promote <commit> | topup-gc | topup-rollback | topup-reapply <commit> | topup-prune <commit>" >&2; exit 2 ;;
+    echo "usage: $0 get [<commit>] | latest | latest-tag | put | prune | topup-make <tip> <dir> | topup-put <dir> | topup-promote <commit> | topup-gc | topup-rollback | topup-reapply <commit> | topup-prune <commit>" >&2; exit 2 ;;
 esac

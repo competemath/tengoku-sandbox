@@ -5,6 +5,9 @@ name: release
 # compiled cache by digest, and the changelog of the PRs merged since the previous release. Every asset carries a
 # build-provenance attestation, and the bill an SBOM attestation bound to the source archive; docs/releases.md says how
 # to verify them. Nothing here compiles Lean, and nothing comes from a PR: it runs on a commit already on main.
+# The release is tagged source-vX.Y.Z: the dataset snapshot (snapshot.yml) owns vX.Y.Z, and the two kinds must never take each
+# other's tag. A version is one commit: when the dataset release of the same version exists, this one is cut from its commit. The
+# nightly cache the release names is marked kept-for=<tag> in its notes, so scripts/cache.sh never prunes it.
 on:
   workflow_dispatch:
     inputs:
@@ -38,6 +41,7 @@ jobs:
     env:
       TENGOKU_REPO: ${{ github.repository }}
       VERSION: ${{ inputs.version }}
+      TAG: source-${{ inputs.version }}   # checked below: VERSION is vMAJOR.MINOR.PATCH
       WANT: ${{ inputs.commit }}
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -47,15 +51,30 @@ jobs:
         id: pick
         run: |
           [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::the version must be vMAJOR.MINOR.PATCH (optionally -suffix)"; exit 1; }
-          if git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then echo "::error::$VERSION already exists"; exit 1; fi
+          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then echo "::error::$TAG already exists"; exit 1; fi
           # a draft left by a run that failed before publishing (no tag yet): cleared, so the release can be re-run
-          if [ "$(gh release view "$VERSION" -R "$TENGOKU_REPO" --json isDraft --jq .isDraft 2> /dev/null)" = true ]; then
-            gh release delete "$VERSION" -R "$TENGOKU_REPO" --yes
+          if [ "$(gh release view "$TAG" -R "$TENGOKU_REPO" --json isDraft --jq .isDraft 2> /dev/null)" = true ]; then
+            gh release delete "$TAG" -R "$TENGOKU_REPO" --yes
           fi
-          commit=$(git rev-parse "${WANT:-$(scripts/cache.sh latest)}^{commit}")
+          # one version, one commit: the dataset release of this version, when it exists, names the commit (its snapshot.json)
+          dataset=""
+          if [ "$(gh release view "$VERSION" -R "$TENGOKU_REPO" --json isDraft --jq .isDraft 2> /dev/null)" = false ]; then
+            gh release download "$VERSION" -R "$TENGOKU_REPO" -p snapshot.json -D dataset-release
+            dataset=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' dataset-release/snapshot.json)
+          fi
+          commit=$(git rev-parse "${WANT:-${dataset:-$(scripts/cache.sh latest)}}^{commit}")
+          if [ -n "$dataset" ] && [ "$commit" != "$dataset" ]; then
+            echo "::error::the dataset release $VERSION is of $dataset, not $commit: cut $TAG from $dataset (leave the commit empty)"; exit 1
+          fi
           git merge-base --is-ancestor "$commit" origin/main || { echo "::error::$commit is not on main"; exit 1; }
           cache=$(gh api "repos/$TENGOKU_REPO/releases" --paginate --jq ".[] | select(.draft == false) | select(.tag_name | startswith(\"cache-\")) | select(.body | startswith(\"commit=$commit\")) | .tag_name" | sed -n 1p)
           [ -n "$cache" ] || { echo "::error::no published cache was built from $commit: release a commit the nightly build published"; exit 1; }
+          # the release's cache manifest points at this cache: from now on the nightly pruning leaves it (scripts/cache.sh prune_caches)
+          notes=$(gh release view "$cache" -R "$TENGOKU_REPO" --json body --jq .body)
+          if ! grep -qxF "kept-for=$TAG" <<< "$notes"; then
+            gh release edit "$cache" -R "$TENGOKU_REPO" --notes "$notes
+          kept-for=$TAG"
+          fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "cache=$cache" >> "$GITHUB_OUTPUT"
           echo "releasing $VERSION: commit $commit, cache $cache"
@@ -97,7 +116,7 @@ jobs:
                       "url": f"https://github.com/{os.environ['TENGOKU_REPO']}/releases/tag/{os.environ['CACHE']}", "parts": sorted(parts, key=lambda p: p["name"])}
           json.dump(manifest, open(f"tengoku-{os.environ['VERSION']}-cache.json", "w"), indent=2)
           PY
-          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$COMMIT^" 2> /dev/null || true)
+          prev=$(git describe --tags --abbrev=0 --match 'source-v[0-9]*' "$COMMIT^" 2> /dev/null || true)
           {
             echo "## Tengoku $VERSION"
             echo
@@ -113,7 +132,7 @@ jobs:
         env:
           COMMIT: ${{ steps.pick.outputs.commit }}
         run: |
-          gh release create "$VERSION" -R "$TENGOKU_REPO" --draft --target "$COMMIT" --title "Tengoku $VERSION" --notes-file "CHANGELOG-$VERSION.md" \
+          gh release create "$TAG" -R "$TENGOKU_REPO" --draft --target "$COMMIT" --title "Tengoku $VERSION (source)" --notes-file "CHANGELOG-$VERSION.md" \
             "tengoku-$VERSION-source.tar.gz" "tengoku-$VERSION.cdx.json" "tengoku-$VERSION-cache.json" "tengoku-$VERSION-independent-check.json" \
             "CHANGELOG-$VERSION.md"
       - name: Attest every asset
@@ -131,4 +150,4 @@ jobs:
           subject-path: tengoku-${{ inputs.version }}-source.tar.gz
           sbom-path: tengoku-${{ inputs.version }}.cdx.json
       - name: Publish the release (both attestations exist)
-        run: gh release edit "$VERSION" -R "$TENGOKU_REPO" --draft=false
+        run: gh release edit "$TAG" -R "$TENGOKU_REPO" --draft=false
