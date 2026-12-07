@@ -59,8 +59,13 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/fuzz"
           "$RUNNER_TEMP/fuzz/bin/pip" install -q --require-hashes -r scripts/ci/requirements/fuzz.txt
           "$RUNNER_TEMP/fuzz/bin/python" scripts/ci/fuzz/run.py --changed HEAD^1 HEAD
-      - uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
-        with: { args: -color }
+      # actionlint, and the ShellCheck it runs on every `run:`, each at the version in scripts/ci/pinned_tools.txt, checked against its digest.
+      # The rhysd/actionlint action built its image when the job ran, from `koalaman/shellcheck-alpine:stable`: ShellCheck 0.12.0 reached it on
+      # 2026-12-07 and failed this job on every tooling PR at once, for lines none of them changed. A new version now comes in by a PR.
+      - name: actionlint, with ShellCheck (pinned)
+        run: |
+          bash scripts/ci/pinned_tool.sh "$RUNNER_TEMP/tools" actionlint shellcheck
+          "$RUNNER_TEMP/tools/actionlint" -color -shellcheck="$RUNNER_TEMP/tools/shellcheck"
 
   # The program that lists the tree's command keywords (tools/CommandKeywords.lean; the content lint reads schemas/command-keywords.json) compiles and runs on a
   # clean checkout. Smoke test on Lean's own grammar: the tree is not built here, the nightly build compares the real list.
