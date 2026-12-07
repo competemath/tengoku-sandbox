@@ -16,7 +16,8 @@ licence that was already listed, and 3 intake libraries had shipped with no lice
 A NOTICE file is reproduced "as it was at the commit Tengoku took": for a pinned repository the reproduction must name
 that commit, and its text must be the file's text there. A repository these rules cannot check (a corpus that is not a
 GitHub repository or not pinned to a full commit id, an intake manifest that pins no GitHub commit) is reported, not
-passed over in silence.
+passed over in silence. NOTICE reproduces each file once, and schemas/sources.json names each key once: a second block
+under one heading, or a second entry under one key, would hide the first from these checks.
 
 Exit status 1, with what is missing, when anything is.
 """
@@ -28,6 +29,7 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Callable
 
@@ -35,6 +37,26 @@ ROOT = Path(__file__).resolve().parent.parent
 # The heading in LICENSE-THIRD-PARTY.md section 5 that holds each licence's text.
 TEXTS = {"MIT": "### MIT", "BSD-3-Clause": "### BSD 3-Clause"}
 GITHUB = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?/?$", re.I)
+
+
+class DuplicateKey(ValueError):
+    """A JSON object that names one key twice."""
+
+
+def strict_json(text: str | bytes):
+    """json.loads, except that an object naming one key twice is an error. json.loads keeps the last of the two without a
+    word, so an entry added under a key that is already there hides the first from every check that reads the file
+    (review of the notices check, 2026-12-07). For any file a check must see whole."""
+
+    def pairs(items: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for k, v in items:
+            if k in out:
+                raise DuplicateKey(f"the key {k!r} appears more than once in one object")
+            out[k] = v
+        return out
+
+    return json.loads(text, object_pairs_hook=pairs)
 
 
 def slug(url: str) -> str | None:
@@ -72,8 +94,8 @@ INTAKE = ROOT / "data/intake"
 def pin(first_line: str) -> tuple[str, str] | None:
     """The (repository, commit) an intake manifest pins: its first record's `source_url`. None for anything else."""
     try:
-        url = json.loads(first_line).get("source_url") if first_line.strip() else None
-    except (ValueError, AttributeError):
+        url = strict_json(first_line).get("source_url") if first_line.strip() else None
+    except (ValueError, AttributeError):  # not JSON, not an object, or a key named twice (two source_urls: which one?)
         return None
     m = BLOB.match(url) if isinstance(url, str) else None
     return (m.group(1).lower(), m.group(2).lower()) if m else None
@@ -121,7 +143,7 @@ def unchecked(registry: dict, manifests: dict[str, str] | None = None) -> list[s
     for path, line in sorted((manifest_firsts() if manifests is None else manifests).items()):
         if pin(line) is None:
             out.append(
-                f"{path}: its first record's source_url names no GitHub file at a full commit, so the library's licence and NOTICE cannot be checked"
+                f"{path}: its first record's source_url does not name one GitHub file at a full commit, so the library's licence and NOTICE cannot be checked"
             )
     return out
 
@@ -147,12 +169,13 @@ REPRODUCED = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+), file (\S+) at c
 SEPARATOR = re.compile(r"={20,}")
 
 
-def reproductions(notice: str) -> dict[tuple[str, str, str], str]:
-    """Each upstream NOTICE file NOTICE reproduces, keyed (repository, file name, commit) with the repository and commit in
-    lower case and the file name as written (GitHub paths are case-sensitive), with its text: from the separator line
-    that closes its heading block to the separator line that opens the next `NOTICE of` block."""
+def reproduction_blocks(notice: str) -> list[tuple[tuple[str, str, str], str]]:
+    """Every block of NOTICE that reproduces an upstream NOTICE file, in order: its heading's (repository, file name,
+    commit), with the repository and commit in lower case and the file name as written (GitHub paths are case-sensitive),
+    and its text, from the separator line that closes its heading block to the separator line that opens the next
+    `NOTICE of` block. A heading that appears twice gives two blocks: each is read."""
     lines = notice.splitlines()
-    out = {}
+    out = []
     for i, line in enumerate(lines):
         m = REPRODUCED.fullmatch(line.strip())
         if not m:
@@ -166,17 +189,34 @@ def reproductions(notice: str) -> dict[tuple[str, str, str], str]:
             ),
             len(lines),
         )
-        out[(m.group(1).lower(), m.group(2), m.group(3).lower())] = "\n".join(lines[start + 1 : end])
+        out.append(((m.group(1).lower(), m.group(2), m.group(3).lower()), "\n".join(lines[start + 1 : end])))
     return out
+
+
+def reproductions(notice: str) -> dict[tuple[str, str, str], str]:
+    """The reproductions of NOTICE by heading, for what asks only which headings there are. A heading that appears twice
+    keeps its last block here: `duplicated` reports it, and `altered` reads every block."""
+    return dict(reproduction_blocks(notice))
+
+
+def duplicated(notice: str) -> list[str]:
+    """Each heading NOTICE gives to more than one block. One copy is all NOTICE needs, and a second one under the same
+    heading made an edited first copy look untouched (review of the notices check, 2026-12-07)."""
+    counts = Counter(key for key, _ in reproduction_blocks(notice))
+    return [
+        f"{s}: {name} at {commit} is reproduced {n} times in NOTICE; keep one copy"
+        for (s, name, commit), n in sorted(counts.items())
+        if n > 1
+    ]
+
+
+def _norm(t: str) -> str:
+    return "\n".join(line.rstrip() for line in t.replace("\r\n", "\n").split("\n")).strip("\n")
 
 
 def same_text(a: str, b: str) -> bool:
     """The same text, line for line, apart from line endings, trailing spaces and blank lines at either end."""
-
-    def norm(t: str) -> str:
-        return "\n".join(line.rstrip() for line in t.replace("\r\n", "\n").split("\n")).strip("\n")
-
-    return norm(a) == norm(b)
+    return _norm(a) == _norm(b)
 
 
 def missing_notices(found: dict[tuple[str, str | None], list[str]], notice: str) -> list[str]:
@@ -197,17 +237,25 @@ def missing_notices(found: dict[tuple[str, str | None], list[str]], notice: str)
 
 def altered(before: str, after: str, read: Callable[[str, str, str], str | None]) -> list[str]:
     """Each reproduction in NOTICE `after` that is new or changed since `before`, whose text is not the file's text at
-    the commit it names (`read`: repository, commit, file name -> the text, None when it cannot be read)."""
-    old = reproductions(before)
-    out = []
-    for (s, name, commit), text in sorted(reproductions(after).items()):
-        if (s, name, commit) in old and same_text(old[(s, name, commit)], text):
+    the commit it names (`read`: repository, commit, file name -> the text, None when it cannot be read). Every block is
+    judged on its own: one is untouched only when `before` has a block with the same heading and the same text."""
+    old = {(key, _norm(text)) for key, text in reproduction_blocks(before)}
+    fetched: dict[tuple[str, str, str], str | None] = {}
+    out: list[str] = []
+    for (s, name, commit), text in sorted(reproduction_blocks(after)):
+        if ((s, name, commit), _norm(text)) in old:
             continue  # untouched (a block after it moves where it ends, not what it says)
-        upstream_text = read(s, commit, name)
+        if (s, name, commit) not in fetched:
+            fetched[(s, name, commit)] = read(s, commit, name)
+        upstream_text = fetched[(s, name, commit)]
         if upstream_text is None:
-            out.append(f"{s}: {name} cannot be read on GitHub at {commit}, so its reproduction in NOTICE cannot be compared")
+            problem = f"{s}: {name} cannot be read on GitHub at {commit}, so its reproduction in NOTICE cannot be compared"
         elif not same_text(upstream_text, text):
-            out.append(f"{s}: the reproduction of {name} in NOTICE is not the file as it is at {commit}")
+            problem = f"{s}: the reproduction of {name} in NOTICE is not the file as it is at {commit}"
+        else:
+            continue
+        if problem not in out:
+            out.append(problem)
     return out
 
 
@@ -253,14 +301,21 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--upstream", action="store_true", help="also check the registered repositories' NOTICE files (needs gh)")
     args = ap.parse_args(argv)
-    registry = json.loads((ROOT / "schemas/sources.json").read_text(encoding="utf-8"))
+    try:
+        registry = strict_json((ROOT / "schemas/sources.json").read_text(encoding="utf-8"))
+    except ValueError as e:
+        print(f"schemas/sources.json cannot be read: {e}")
+        return 1
+    notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
     problems = (
-        unchecked(registry) + unlicensed(registry) + missing_rows(registry, (ROOT / "LICENSE-THIRD-PARTY.md").read_text(encoding="utf-8"))
+        unchecked(registry)
+        + unlicensed(registry)
+        + missing_rows(registry, (ROOT / "LICENSE-THIRD-PARTY.md").read_text(encoding="utf-8"))
+        + duplicated(notice)
     )
     warnings: list[str] = []
     if args.upstream:
         found, warnings = upstream(registry)
-        notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
         problems += missing_notices(found, notice) + altered("", notice, gh_file)
     for line in warnings:
         print(f"warning: {line}")

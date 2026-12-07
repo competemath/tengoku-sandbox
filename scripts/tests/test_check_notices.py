@@ -47,6 +47,24 @@ REGISTRY = {
 }
 
 
+class StrictJson(unittest.TestCase):
+    """strict_json: json.loads keeps the last of two equal keys without a word; this refuses them, at any depth."""
+
+    def test_a_key_named_twice_is_refused_at_any_depth(self):
+        for text in ('{"a": 1, "a": 2}', '{"x": {"a": 1, "a": 1}}', '[{"a": 1}, {"b": 1, "b": 2}]'):
+            with self.subTest(text):
+                with self.assertRaises(cn.DuplicateKey):
+                    cn.strict_json(text)
+        self.assertTrue(issubclass(cn.DuplicateKey, ValueError))  # every caller that handles bad JSON handles this too
+
+    def test_anything_else_reads_as_json_loads_reads_it(self):
+        for text in ('{"a": 1, "b": {"a": 2}}', "[1, 2]", '"s"', '[{"a": 1}, {"a": 2}]', b'{"a": [1]}'):
+            self.assertEqual(cn.strict_json(text), json.loads(text))
+
+    def test_the_repository_registry_names_each_key_once(self):
+        cn.strict_json((ROOT / "schemas/sources.json").read_text(encoding="utf-8"))
+
+
 class Rows(unittest.TestCase):
     def test_a_library_without_a_row_is_reported_and_a_listed_one_is_not(self):
         out = cn.missing_rows(REGISTRY, THIRD_PARTY)
@@ -167,6 +185,7 @@ class Notices(unittest.TestCase):
             "{",
             json.dumps({"source_url": 5}),
             json.dumps({"source_url": "https://github.com/o/r?x/blob/" + "a" * 40 + "/X"}),
+            good[:-1] + ', "source_url": "https://github.com/o/other/blob/' + "b" * 40 + '/X.lean"}',  # two source_urls: which one?
         ):
             self.assertIsNone(cn.pin(bad), bad)
 
@@ -223,6 +242,33 @@ class Reproductions(unittest.TestCase):
         )
         self.assertEqual(sorted(read), [("o/a", "a" * 40, "NOTICE"), ("o/b", "b" * 40, "NOTICE.md")])  # the name as written
 
+    def test_an_edited_block_is_compared_even_when_an_untouched_copy_follows_under_its_heading(self):
+        # the review's case: edit a reproduction, then append the original under the same heading; the last block used to
+        # be the only one read, and it matched the base, so the edited one reached NOTICE unread
+        before = "Tengoku\n\n" + block("o/a", "a" * 40, "A, by its authors")
+        after = "Tengoku\n\n" + block("o/a", "a" * 40, "A, by its authors\nand one line more") + block("o/a", "a" * 40, "A, by its authors")
+        read = []
+
+        def fetch(s, commit, name):
+            read.append(s)
+            return "A, by its authors\n"
+
+        self.assertEqual(
+            cn.altered(before, after, fetch), [f"o/a: the reproduction of NOTICE in NOTICE is not the file as it is at {'a' * 40}"]
+        )
+        self.assertEqual(read, ["o/a"])  # read once, though two blocks name it
+        self.assertEqual(cn.duplicated(after), [f"o/a: NOTICE at {'a' * 40} is reproduced 2 times in NOTICE; keep one copy"])
+        self.assertEqual(len(cn.reproduction_blocks(after)), 2)
+        two_edits = block("o/a", "a" * 40, "A, edited") + block("o/a", "a" * 40, "A, edited again")
+        read.clear()
+        self.assertEqual(len(cn.altered("", two_edits, fetch)), 1)  # one finding per heading, not one per block
+        self.assertEqual(read, ["o/a"])  # and one request to GitHub
+
+    def test_one_block_per_heading_is_not_a_duplicate(self):
+        self.assertEqual(cn.duplicated(self.NOTICE), [])
+        self.assertEqual(cn.duplicated(block("o/a", "a" * 40, "A") + block("o/a", "b" * 40, "A")), [])  # two commits, two headings
+        self.assertEqual(cn.duplicated((ROOT / "NOTICE").read_text(encoding="utf-8")), [])
+
     def test_a_reproduction_that_cannot_be_read_is_reported(self):
         self.assertEqual(
             cn.altered("", block("o/a", "a" * 40, "A"), lambda *a: None),
@@ -269,7 +315,7 @@ class Unchecked(unittest.TestCase):
         self.assertEqual(
             cn.unchecked({"licences": {}, "corpora": {}}, manifests),
             [
-                f"data/intake/{lib}/manifest.jsonl: its first record's source_url names no GitHub file at a full commit, so the library's licence and NOTICE cannot be checked"
+                f"data/intake/{lib}/manifest.jsonl: its first record's source_url does not name one GitHub file at a full commit, so the library's licence and NOTICE cannot be checked"
                 for lib in ("bad", "odd")
             ],
         )
@@ -381,6 +427,26 @@ class Command(unittest.TestCase):
         rc, out = self.run_main(loose, [])
         self.assertEqual(rc, 1, out)
         self.assertIn("corpus x: commit 'main' is not a full 40-character commit id", out)
+
+    def test_a_key_named_twice_in_the_registry_fails_the_command(self):
+        (self.root / "schemas/sources.json").write_text(
+            '{"licences": {"https://github.com/owner/listed": "MIT", "https://github.com/owner/listed": "Apache-2.0"}, "corpora": {}}',
+            encoding="utf-8",
+        )
+        with mock.patch.object(cn, "ROOT", self.root), contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = cn.main([])
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn(
+            "schemas/sources.json cannot be read: the key 'https://github.com/owner/listed' appears more than once", out.getvalue()
+        )
+
+    def test_a_heading_reproduced_twice_fails_the_command_without_the_network(self):
+        listed = {"licences": {"https://github.com/owner/listed": "MIT"}, "corpora": {}}
+        twice = block("Owner/Listed", "c" * 40, "Listed, by A")
+        (self.root / "NOTICE").write_text("Tengoku\n\n" + twice + twice, encoding="utf-8")
+        rc, out = self.run_main(listed, [])
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"owner/listed: NOTICE at {'c' * 40} is reproduced 2 times in NOTICE; keep one copy", out)
 
     def test_the_command_passes_on_the_repository(self):
         done = subprocess.run([sys.executable, str(ROOT / "scripts/check_notices.py")], capture_output=True, text=True, check=False)
