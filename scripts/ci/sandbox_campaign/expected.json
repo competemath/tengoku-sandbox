@@ -1,0 +1,70 @@
+{
+  "about": "What a Tengoku pipeline campaign must observe when its CI gates, workflow rules, axiom scanner, notices check, and optional splitcheck auditor run on synthetic repositories and exports in competemath/tengoku-sandbox. Changed only by a commit to competemath/tengoku-sandbox main.",
+  "required_capabilities": [
+    "pr_gates",
+    "workflow_rules",
+    "axiom_scan"
+  ],
+  "capabilities": {
+    "pr_gates": {
+      "requires_file": "scripts/ci/classify.py",
+      "expect": {
+        "scenarios": {
+          "bad_source_url": "fail",
+          "clean_append": "pass",
+          "credit_removed": "fail",
+          "delete_in_staging": "fail",
+          "derived_hand_edit": "fail",
+          "duplicate_in_pr": "fail",
+          "eval_in_context": "fail",
+          "forbidden_option": "fail",
+          "multi_purpose": "fail",
+          "native_decide": "fail",
+          "unsafe_def": "fail",
+          "unsigned_commit": "fail",
+          "vacuous_acked": "pass",
+          "vacuous_unacked": "fail"
+        }
+      }
+    },
+    "workflow_rules": {
+      "requires_file": "scripts/ci/workflow_rules.py",
+      "expect": {
+        "workflow_cases": {
+          "clean_workflow": "pass",
+          "persist_credentials_missing": "fail",
+          "unpinned_action": "fail",
+          "write_and_pr_checkout": "fail"
+        }
+      }
+    },
+    "axiom_scan": {
+      "requires_file": "scripts/ci/axiom_scan.py",
+      "expect": {
+        "axiom_cases": {
+          "sorry_theorem": "fail",
+          "standard_axioms_clean": "pass",
+          "unknown_nonprelude_axiom": "fail"
+        }
+      }
+    },
+    "notices": {
+      "requires_file": "scripts/ci/notices_check.py",
+      "expect": {
+        "notices_cases": {
+          "duplicate_json_key": "fail"
+        }
+      }
+    },
+    "splitcheck": {
+      "requires_file": "tools/splitcheck/bookkeeper/Cargo.toml",
+      "expect": {
+        "splitcheck_cases": {
+          "coc_two_chunk_join": "pass",
+          "forged_uses_digest_refused": "fail",
+          "sorry_target_refused": "fail"
+        }
+      }
+    }
+  }
+}

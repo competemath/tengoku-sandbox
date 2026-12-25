@@ -1,0 +1,222 @@
+# Per-commit attested pipeline campaign for competemath/tengoku (mirroring competemath/emissary-sandbox's campaign.yml).
+#
+#   poll   (cron every 15 min, and on pushes updating the expectation/judge) finds competemath/tengoku's main tip and open
+#          CI-class pull requests that do not yet have a campaign run, and dispatches at most 4 single-runner campaigns per tick.
+#   run    executes the candidate commit's CI gate scripts (classify, append-only, credits, validate-records, lint-banked,
+#          dco, vacuity, workflow-rules, axiom-scan, notices-check, and optional splitcheck) on synthetic repositories in an
+#          unprivileged job (`contents: read` only, no secrets, no write or attestation tokens) and uploads raw observations.
+#   judge  separate trusted job running ONLY code from competemath/tengoku-sandbox main: compares the raw observation against
+#          scripts/ci/sandbox_campaign/expected.json and signs result.json with Sigstore SLSA build provenance (`attestations: write`),
+#          which competemath/tengoku's `campaign-gate.yml` verifies via `gh attestation verify`.
+name: campaign
+run-name: campaign ${{ inputs.tengoku_sha || 'poll' }}
+on:
+  workflow_dispatch:
+    inputs:
+      tengoku_sha:
+        description: "Full 40-char commit SHA of competemath/tengoku to run the campaign for"
+        required: false
+        default: ""
+  schedule:
+    - cron: "*/15 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "scripts/ci/sandbox_campaign/**"
+      - ".github/workflows/campaign.yml"
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TENGOKU: competemath/tengoku
+
+jobs:
+  poll:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2
+        with: { egress-policy: audit }
+      - name: Find CI-class commits on competemath/tengoku needing an attested campaign
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          is_ci_path() {
+            case "$1" in
+              schemas/sources.json|*.md) return 1 ;;
+              scripts/*|.github/*|schemas/*|tools/*|lean-toolchain|lakefile.toml|lake-manifest.json) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          want_shas=()
+          main_sha="$(gh api "repos/$TENGOKU/commits/main" --jq .sha)"
+          if [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            want_shas+=("$main_sha")
+          fi
+          while IFS=$'\t' read -r pr_sha pr_files; do
+            [[ "$pr_sha" =~ ^[0-9a-f]{40}$ ]] || continue
+            needs_ci=0
+            for f in $pr_files; do
+              if is_ci_path "$f"; then
+                needs_ci=1
+                break
+              fi
+            done
+            if [ "$needs_ci" -eq 1 ]; then
+              want_shas+=("$pr_sha")
+            fi
+          done < <(gh pr list -R "$TENGOKU" --state open --limit 50 --json headRefOid,files --jq '.[] | [.headRefOid, ([.files[].path] | join(" "))] | @tsv')
+
+          existing="$(gh run list -R "$GITHUB_REPOSITORY" --workflow campaign.yml --limit 250 --json displayTitle,status --jq '.[] | "\(.displayTitle)\t\(.status)"')"
+          dispatched=0
+          seen=" "
+          for sha in "${want_shas[@]}"; do
+            case "$seen" in
+              *" $sha "*) continue ;;
+            esac
+            seen="$seen$sha "
+            skip=0
+            while IFS=$'\t' read -r title st; do
+              [ "$title" = "campaign $sha" ] || continue
+              if [ "$st" != "completed" ] || [ "$EVENT" != "push" ]; then
+                skip=1
+                break
+              fi
+            done <<< "$existing"
+            if [ "$skip" -eq 1 ]; then
+              continue
+            fi
+            gh workflow run campaign.yml -R "$GITHUB_REPOSITORY" --ref main -f tengoku_sha="$sha"
+            echo "dispatched campaign for $sha"
+            dispatched=$((dispatched + 1))
+            if [ "$dispatched" -ge 4 ]; then
+              break
+            fi
+          done
+
+  run:
+    if: github.event_name == 'workflow_dispatch' && inputs.tengoku_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      SHA: ${{ inputs.tengoku_sha }}
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2
+        with: { egress-policy: audit }
+      - name: Validate commit SHA
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::tengoku_sha must be a full 40-char lowercase hex SHA"; exit 1; }'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/sandbox_campaign/
+            /scripts/ci/requirements/
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with: { python-version: "3.12" }
+      - run: pip install -q --require-hashes --only-binary ':all:' -r scripts/ci/requirements/yaml.txt
+      - name: Sparse-checkout candidate competemath/tengoku commit
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU" candidate
+          git -C candidate sparse-checkout set --no-cone "/scripts/" "/.github/" "/schemas/" "/tools/" "/lean-toolchain" "/lakefile.toml" "/lake-manifest.json" "/LICENSE-THIRD-PARTY.md" "/NOTICE"
+          git -C candidate fetch -q origin "$SHA" || git -C candidate fetch -q origin "+refs/pull/*/head:refs/remotes/pull/*"
+          git -C candidate checkout -q "$SHA"
+      - name: Exercise candidate gates and record raw observations
+        run: python3 scripts/ci/sandbox_campaign/exercise.py --tengoku candidate --out raw
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: "!cancelled()"
+        with:
+          name: raw-${{ inputs.tengoku_sha }}
+          path: raw/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  judge:
+    needs: run
+    if: "!cancelled() && github.event_name == 'workflow_dispatch' && inputs.tengoku_sha != ''"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      SHA: ${{ inputs.tengoku_sha }}
+      RUN_RESULT: ${{ needs.run.result }}
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2
+        with: { egress-policy: audit }
+      - name: Validate commit SHA
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::tengoku_sha must be a full 40-char lowercase hex SHA"; exit 1; }'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/sandbox_campaign/
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: raw-${{ inputs.tengoku_sha }}
+          path: raw
+      - name: Inspect candidate file list without executing candidate code
+        run: |
+          set -euo pipefail
+          mkdir -p raw
+          git clone -q --filter=blob:none --no-checkout "https://github.com/$TENGOKU" candidate-meta
+          git -C candidate-meta fetch -q origin "$SHA" || git -C candidate-meta fetch -q origin "+refs/pull/*/head:refs/remotes/pull/*"
+          git -C candidate-meta ls-tree -r --name-only "$SHA" | python3 -c "import json, sys; print(json.dumps(sorted(l.strip() for l in sys.stdin if l.strip())))" > files.json
+      - name: Judge observation against expected.json and write result.json
+        run: |
+          set -euo pipefail
+          if python3 scripts/ci/sandbox_campaign/judge.py --observation raw/observation.json --expected scripts/ci/sandbox_campaign/expected.json --files files.json --out verdict.json >/dev/null; then
+            verdict_ok=1
+          else
+            verdict_ok=0
+          fi
+          [ "$RUN_RESULT" = "success" ] || verdict_ok=0
+          VERDICT_OK="$verdict_ok" python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          v = json.loads(Path("verdict.json").read_text(encoding="utf-8")) if Path("verdict.json").is_file() else {"ok": False, "failures": ["no verdict"]}
+          ok = bool(v.get("ok") is True and os.environ.get("RUN_RESULT") == "success" and os.environ.get("VERDICT_OK") == "1")
+          result = {
+              "schema": 1,
+              "tengoku_repo": os.environ["TENGOKU"],
+              "tengoku_sha": os.environ["SHA"],
+              "sandbox_sha": os.environ["GITHUB_SHA"],
+              "sandbox_run": os.environ["GITHUB_RUN_ID"],
+              "expected_sha256": hashlib.sha256(Path("scripts/ci/sandbox_campaign/expected.json").read_bytes()).hexdigest(),
+              "run_job": os.environ["RUN_RESULT"],
+              "ok": ok,
+              "verdict": v,
+          }
+          Path("result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print(json.dumps(result, indent=2, sort_keys=True))
+          PY
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: result.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result-${{ inputs.tengoku_sha }}
+          path: result.json
+          retention-days: 90
