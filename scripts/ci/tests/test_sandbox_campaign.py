@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -58,7 +59,7 @@ class SandboxCampaignTests(unittest.TestCase):
             self.assertTrue(verdict["ok"])
             self.assertEqual(verdict["failures"], [])
             self.assertEqual(verdict["enforced"], ["axiom_scan", "notices", "pr_gates", "workflow_rules"])
-            self.assertEqual(verdict["skipped"], ["splitcheck"])
+            self.assertEqual(verdict["skipped"], ["evolution", "splitcheck"])
 
     def test_judge_rejects_removed_required_capability_and_mismatched_observations(self) -> None:
         expected = json.loads(EXPECTED_PATH.read_text(encoding="utf-8"))
@@ -148,6 +149,105 @@ class SandboxCampaignTests(unittest.TestCase):
             )
             self.assertTrue(v["ok"], v)
             self.assertIn("splitcheck", v["enforced"])
+
+    def test_evolution_capability_enforced_when_present_and_fails_closed(self) -> None:
+        expected = json.loads(EXPECTED_PATH.read_text(encoding="utf-8"))
+        self.assertIsNone(ex.exercise_evolution(ROOT))
+        evo_want = dict(expected["capabilities"]["evolution"]["expect"]["evolution_cases"])
+
+        # Exercise `exercise_evolution` end-to-end against a self-contained stub candidate tree
+        # (ensures full branch & line coverage of the evolution campaign exerciser itself).
+        with tempfile.TemporaryDirectory(prefix="tg-camp-evo-unit-") as td:
+            cand = Path(td) / "cand"
+            shutil.copytree(ROOT / "schemas", cand / "schemas")
+            for rel, body in {
+                "scripts/ci/evolution_rehearsal.py": "# marker\n",
+                "scripts/ci/autotag_push.py": "OK = 1\n",
+                "scripts/ci/born_tagged.py": "OK = 1\n",
+                "scripts/ci/autotag.py": (
+                    "import json, sys\nprint(json.dumps({'lane': '', 'modules': [], 'paths': [], 'refused': '', 'tagged': False}))\n"
+                ),
+                "scripts/ci/classify.py": (
+                    "import os, subprocess, sys\n"
+                    "out = subprocess.run(['git', 'diff', '--name-only', f'{sys.argv[1]}...{sys.argv[2]}'], capture_output=True, text=True, check=True).stdout\n"
+                    "if 'graduation.json' in out:\n"
+                    "    print('class=evolution-promote')\n"
+                    "elif 'seed.json' in out:\n"
+                    "    print('class=evolution-seed')\n"
+                    "elif os.environ.get('PR_BASE_REF') == 'evolution':\n"
+                    "    print('class=evolution-sync')\n"
+                    "else:\n"
+                    "    sys.exit(1)\n"
+                ),
+                "scripts/ci/evolution_check.py": "print('evolution-sync ok')\n",
+                "scripts/ci/imports_resolve.py": "print('imports OK')\n",
+                "scripts/ci/lint_banked.py": "print('content lint OK')\n",
+                "scripts/ci/credits.py": (
+                    "import subprocess, sys\n"
+                    "out = subprocess.run(['git', 'diff', '--name-only', f'{sys.argv[1]}...{sys.argv[2]}'], capture_output=True, text=True, check=True).stdout\n"
+                    "if 'NOTICE' in out:\n"
+                    "    sys.exit(1)\n"
+                    "print('credits OK')\n"
+                ),
+                "scripts/cache.sh": (
+                    "\n" * 31
+                    + '_evo_ref="${TENGOKU_BRANCH_REF#refs/heads/}"\n'
+                    + 'if [[ "$_evo_ref" == "evolution" ]]; then\n'
+                    + '  _tc="$(tr -d "[:space:]" < lean-toolchain)"\n'
+                    + '  CACHE_CHANNEL="evo-${_tc#leanprover/lean4:}"\n'
+                    + '  POINTER_RELEASE="cache-latest-${CACHE_CHANNEL}"\n'
+                    + "fi\n"
+                    + "\n" * 25
+                ),
+                ".github/workflows/autotag-push.yml": "for f in scripts/ci/autotag_push.py scripts/ci/born_tagged.py scripts/ci/autotag.py; do echo $f; done\n",
+                ".github/workflows/autotag-build.yml": "TENGOKU_BRANCH_REF: ${{ format('refs/heads/{0}', github.event.pull_request.base.ref) }}\n",
+                ".github/workflows/pr-gate.yml": '\n  queue-recheck:\n    env:\n      TENGOKU_ISNAD_REQUIRED: "${{ vars.TENGOKU_ISNAD_REQUIRED }}"\n  pr-gate:\n',
+                ".github/workflows/queue-gate.yml": 'EVO_SYNC: "${{ steps.seed.outputs.evo_sync }}"\nseed_args=("origin/$evo_branch")\n',
+            }.items():
+                p = cand / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+
+            evo_obs = ex.exercise_evolution(cand)
+            self.assertEqual(evo_obs, evo_want)
+
+        v_ok = jd.judge(
+            {
+                "scenarios": expected["capabilities"]["pr_gates"]["expect"]["scenarios"],
+                "workflow_cases": expected["capabilities"]["workflow_rules"]["expect"]["workflow_cases"],
+                "axiom_cases": expected["capabilities"]["axiom_scan"]["expect"]["axiom_cases"],
+                "evolution_cases": evo_obs,
+            },
+            expected,
+            {
+                "scripts/ci/classify.py",
+                "scripts/ci/workflow_rules.py",
+                "scripts/ci/axiom_scan.py",
+                "scripts/ci/evolution_rehearsal.py",
+            },
+        )
+        self.assertTrue(v_ok["ok"], v_ok)
+        self.assertIn("evolution", v_ok["enforced"])
+
+        # Mutating a negative case (credits_promote_notice_fail unexpectedly passing) MUST fail closed
+        bad_evo = {**evo_want, "credits_promote_notice_fail": "pass"}
+        v_bad = jd.judge(
+            {
+                "scenarios": expected["capabilities"]["pr_gates"]["expect"]["scenarios"],
+                "workflow_cases": expected["capabilities"]["workflow_rules"]["expect"]["workflow_cases"],
+                "axiom_cases": expected["capabilities"]["axiom_scan"]["expect"]["axiom_cases"],
+                "evolution_cases": bad_evo,
+            },
+            expected,
+            {
+                "scripts/ci/classify.py",
+                "scripts/ci/workflow_rules.py",
+                "scripts/ci/axiom_scan.py",
+                "scripts/ci/evolution_rehearsal.py",
+            },
+        )
+        self.assertFalse(v_bad["ok"])
+        self.assertTrue(any("credits_promote_notice_fail" in f for f in v_bad["failures"]))
 
     def test_checked_path_rejects_outside_roots(self) -> None:
         with self.assertRaises(SystemExit):
