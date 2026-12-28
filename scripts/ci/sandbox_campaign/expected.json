@@ -65,6 +65,25 @@
           "sorry_target_refused": "fail"
         }
       }
+    },
+    "evolution": {
+      "requires_file": "scripts/ci/evolution_rehearsal.py",
+      "expect": {
+        "evolution_cases": {
+          "autotag_push_isolated_imports": "pass",
+          "born_tagged_evolution_skip": "pass",
+          "cache_channel_isolated": "pass",
+          "credits_promote_notice_fail": "fail",
+          "credits_promote_pass": "pass",
+          "evolution_promote_classify": "pass",
+          "evolution_seed_classify": "pass",
+          "evolution_sync_pass": "pass",
+          "imports_resolve_partial_clone": "pass",
+          "lint_banked_promote_pass": "pass",
+          "lint_banked_seed_pass": "pass",
+          "workflow_env_contracts": "pass"
+        }
+      }
     }
   }
 }

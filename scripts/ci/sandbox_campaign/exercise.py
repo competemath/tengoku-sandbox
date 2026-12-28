@@ -9,8 +9,10 @@ the trusted `judge` job compares those observations against `expected.json` and 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -525,6 +527,306 @@ def exercise_splitcheck(tengoku_root: Path, bookkeeper_bin: Path | None = None) 
         }
 
 
+def exercise_evolution(tengoku_root: Path) -> dict[str, str] | None:
+    """Exercise all 4 Evolution Space stages (sync, seed, intake-on-evolution, promote) on real blobless partial clones."""
+    if not (tengoku_root / "scripts" / "ci" / "evolution_rehearsal.py").is_file():
+        return None
+    ci_dir = tengoku_root / "scripts" / "ci"
+    bump_id = "v4.38.0-rc2"
+    old_tc = "leanprover/lean4:v4.34.0-rc2"
+    new_tc = f"leanprover/lean4:{bump_id}"
+    seed_count = 110  # strictly above PREFETCH_THRESHOLD (100) so promisor batching executes
+
+    def _run_cmd(cmd: list[str], cwd: Path, env: dict[str, str] | None = None, inp: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd, cwd=cwd, env=env, input=inp, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+        )
+
+    def _git(cwd: Path, *args: str) -> str:
+        r = _run_cmd(["git", *args], cwd=cwd)
+        if r.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args[:4])} failed: {r.stderr.strip()[:200]}")
+        return r.stdout
+
+    def _write(repo: Path, rel: str, txt: str) -> None:
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(txt, encoding="utf-8")
+
+    def _commit(repo: Path, msg: str) -> str:
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-s", "-m", msg)
+        return _git(repo, "rev-parse", "HEAD").strip()
+
+    def _gate(repo: Path, script: str, args: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "TENGOKU_CI_ROOT": str(repo), **(extra_env or {})}
+        return _run_cmd([sys.executable, str(ci_dir / script), *args], cwd=repo, env=env)
+
+    out: dict[str, str] = {}
+
+    # 1. Isolated autotag-push.yml script set imports cleanly without checkout
+    atp_wf = tengoku_root / ".github" / "workflows" / "autotag-push.yml"
+    atp_ok = False
+    if atp_wf.is_file():
+        m = re.search(r"for f in (.*?);\s*do", atp_wf.read_text(encoding="utf-8"), re.S)
+        if m:
+            scripts = [tok.strip() for tok in m.group(1).replace("\\\n", " ").split() if tok.strip()]
+            with tempfile.TemporaryDirectory(prefix="tg-camp-atp-") as td:
+                d = Path(td)
+                copied_all = True
+                root_resolved = tengoku_root.resolve()
+                d_resolved = d.resolve()
+                for rel in scripts:
+                    if not re.fullmatch(r"scripts/(?:ci/)?[A-Za-z0-9_]+\.py", rel):
+                        copied_all = False
+                        break
+                    src = (root_resolved / rel).resolve()
+                    dst = (d_resolved / rel).resolve()
+                    if not src.is_relative_to(root_resolved) or not dst.is_relative_to(d_resolved) or not src.is_file():
+                        copied_all = False
+                        break
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dst)
+                if copied_all:
+                    probe = _run_cmd(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-c",
+                            "import sys; sys.path.insert(0, 'scripts/ci'); import autotag_push, born_tagged, autotag; print('OK')",
+                        ],
+                        cwd=d,
+                    )
+                    atp_ok = probe.returncode == 0 and "OK" in probe.stdout
+    out["autotag_push_isolated_imports"] = _verdict(atp_ok)
+
+    # 2. Workflow env/guard contracts across autotag-build, pr-gate queue-recheck, queue-gate
+    wf_ok = True
+    try:
+        atb = (tengoku_root / ".github" / "workflows" / "autotag-build.yml").read_text(encoding="utf-8")
+        pg = (tengoku_root / ".github" / "workflows" / "pr-gate.yml").read_text(encoding="utf-8")
+        qg = (tengoku_root / ".github" / "workflows" / "queue-gate.yml").read_text(encoding="utf-8")
+        qr_idx, pg_idx = pg.find("\n  queue-recheck:"), pg.find("\n  pr-gate:")
+        qr_block = pg[qr_idx:pg_idx] if qr_idx != -1 and pg_idx != -1 else ""
+        if "TENGOKU_BRANCH_REF:" not in atb or "github.event.pull_request.base.ref" not in atb:
+            wf_ok = False
+        if 'TENGOKU_ISNAD_REQUIRED: "${{ vars.TENGOKU_ISNAD_REQUIRED }}"' not in qr_block:
+            wf_ok = False
+        if 'EVO_SYNC: "${{ steps.seed.outputs.evo_sync }}"' not in qg or 'seed_args=("origin/$evo_branch")' not in qg:
+            wf_ok = False
+    except OSError:
+        wf_ok = False
+    out["workflow_env_contracts"] = _verdict(wf_ok)
+
+    # 3. Branch-isolated cache.sh channel for permanent `evolution`
+    cache_ok = False
+    cache_sh = tengoku_root / "scripts" / "cache.sh"
+    if cache_sh.is_file():
+        with tempfile.TemporaryDirectory(prefix="tg-camp-ch-") as td:
+            d = Path(td)
+            (d / "lean-toolchain").write_text(new_tc + "\n", encoding="utf-8")
+            probe = 'source <(sed -n "32,57p" "$1"); printf "%s|%s" "${CACHE_CHANNEL:-}" "${POINTER_RELEASE:-}"'
+            r = _run_cmd(["bash", "-c", probe, "_", str(cache_sh)], cwd=d, env={**os.environ, "TENGOKU_BRANCH_REF": "refs/heads/evolution"})
+            cache_ok = r.returncode == 0 and r.stdout.strip() == f"evo-{bump_id}|cache-latest-evo-{bump_id}"
+    out["cache_channel_isolated"] = _verdict(cache_ok)
+
+    # 4. Synthetic 4-stage repo with bare origin supporting real `--filter=blob:none` partial clones
+    with tempfile.TemporaryDirectory(prefix="tg-camp-evo-") as td:
+        work = Path(td)
+        origin = work / "origin.git"
+        _git(work, "init", "-q", "--bare", str(origin))
+        _git(origin, "config", "uploadpack.allowFilter", "true")
+        _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+        auth = work / "author"
+        _git(work, "init", "-q", "-b", "main", str(auth))
+        _git(auth, "config", "user.name", "Campaign")
+        _git(auth, "config", "user.email", "campaign@tengoku.local")
+        _git(auth, "remote", "add", "origin", origin.as_uri())
+        shutil.copytree(tengoku_root / "schemas", auth / "schemas")
+
+        old_c = "1" * 40
+        _write(auth, "lean-toolchain", old_tc + "\n")
+        _write(auth, "lakefile.toml", 'name = "tengoku"\n')
+        _write(auth, "lake-manifest.json", '{"version": "1.1.0", "packages": []}\n')
+        _write(auth, "SEED.md", "# Seed\n")
+        _write(auth, "NOTICE", "Apache-2.0\nCopyright 2026 CompeteMath\n")
+        _write(auth, "LICENSE-THIRD-PARTY.md", "# Third Party\n")
+        _write(auth, "Tengoku.lean", "import Tengoku.Seed.Init\n")
+        _write(auth, "Tengoku/Seed/Init.lean", "theorem seed_init_ok : True := trivial\n")
+        for i in range(seed_count):
+            _write(auth, f"Tengoku/Seed/Mod{i:03d}.lean", f"import Tengoku.Seed.Init\ntheorem sm{i} : True := trivial\n")
+        _write(auth, "Tengoku/EquationalTheories.lean", "import Tengoku.EquationalTheories.Basic\n")
+        _write(
+            auth, "Tengoku/EquationalTheories/Basic.lean", "import Tengoku.Seed.Init\n-- Authors: Eq\ntheorem eq1 : (1 : Nat) = 1 := rfl\n"
+        )
+        _write(auth, "Tengoku/AlphaLib.lean", "import Tengoku.AlphaLib.Basic\n")
+        _write(auth, "Tengoku/AlphaLib/Basic.lean", "import Tengoku\n-- Authors: Alpha\ntheorem alpha_one : (1 : Nat) = 1 := rfl\n")
+        _write(
+            auth,
+            "data/intake/alpha-lib/manifest.jsonl",
+            json.dumps(
+                {
+                    "name": "AlphaLib.alpha_one",
+                    "statement": "theorem AlphaLib.alpha_one : (1 : Nat) = 1",
+                    "module": "Tengoku.AlphaLib.Basic",
+                    "via": "equal",
+                    "toolchain": old_tc,
+                    "source_url": f"https://github.com/example/alpha/blob/{old_c}/Basic.lean#L1",
+                }
+            )
+            + "\n",
+        )
+        _write(
+            auth, "data/intake/alpha-lib/report.json", json.dumps({"theorems": 1, "gate2_unjudged": [], "bundle_sha256": "a" * 64}) + "\n"
+        )
+        _write(auth, "Tengoku/All.lean", "import Tengoku\nimport Tengoku.EquationalTheories\nimport Tengoku.AlphaLib\n")
+        evo_base = _commit(auth, "base")
+        _git(auth, "push", "-q", "origin", "main:refs/heads/evolution")
+
+        # Advance main (including Mathlib unsafe/macro in Tengoku/Seed/MainExtra.lean)
+        _write(auth, "Tengoku/Seed/MainExtra.lean", "import Tengoku.Seed.Init\nunsafe def main_seed_u : Nat := 1\n")
+        main_tip = _commit(auth, "advance main")
+        _git(auth, "push", "-q", "origin", "main:refs/heads/main")
+
+        # Stage 1: evolution-sync
+        main_tree = _git(auth, "rev-parse", "main^{tree}").strip()
+        sync_sha = _run_cmd(
+            ["git", "commit-tree", main_tree, "-p", evo_base], cwd=auth, inp="sync\n\nSigned-off-by: C <c@t>\n"
+        ).stdout.strip()
+        _git(auth, "update-ref", "refs/heads/evo-sync", sync_sha)
+        _git(auth, "push", "-q", "origin", "refs/heads/evo-sync:refs/heads/evo-sync")
+
+        # Stage 2: evolution-seed (>100 seed modules with Mathlib unsafe/macro)
+        _git(auth, "checkout", "-q", "-B", "evo-seed", sync_sha)
+        _write(auth, "lean-toolchain", new_tc + "\n")
+        _write(auth, "Tengoku/Seed/Init.lean", "set_option autoImplicit true\ntheorem seed_init_ok : True := trivial\n")
+        for i in range(seed_count):
+            extra = '\nunsafe def m_u : Nat := 0\nmacro "m_s" : term => `(0)\n' if i == 0 else ""
+            _write(auth, f"Tengoku/Seed/Mod{i:03d}.lean", f"import Tengoku.Seed.Init\ntheorem sm{i} : (1 : Nat) = 1 := rfl{extra}\n")
+        shutil.rmtree(auth / "Tengoku" / "AlphaLib")
+        (auth / "Tengoku" / "AlphaLib.lean").unlink()
+        shutil.rmtree(auth / "data" / "intake" / "alpha-lib")
+        _write(auth, "Tengoku/All.lean", "import Tengoku\nimport Tengoku.EquationalTheories\n")
+        _write(
+            auth,
+            "Tengoku/EquationalTheories/Basic.lean",
+            "import Tengoku.Seed.Init\n-- Authors: Eq\ntheorem eq1 : (1 : Nat) = 1 := by rfl\n",
+        )
+        _write(auth, f"data/evolution/{bump_id}/seed.json", json.dumps({"schema": 1, "bump_id": bump_id}) + "\n")
+        seed_sha = _commit(auth, "evolution-seed")
+        _git(auth, "push", "-q", "origin", "refs/heads/evo-seed:refs/heads/evo-seed")
+
+        # Stage 3 + Stage 4: upgraded AlphaLib + graduation.json overlay on main_tip
+        _write(auth, "Tengoku/AlphaLib.lean", "import Tengoku.AlphaLib.Basic\n")
+        _write(
+            auth,
+            "Tengoku/AlphaLib/Basic.lean",
+            'import Tengoku\n-- Authors: Alpha\nnamespace AlphaLib\nscoped notation "α1" => (1 : Nat)\ntheorem alpha_one : (1 : Nat) = 1 := rfl\nend AlphaLib\n',
+        )
+        _write(
+            auth,
+            "data/intake/alpha-lib/manifest.jsonl",
+            json.dumps(
+                {
+                    "name": "AlphaLib.alpha_one",
+                    "statement": "theorem AlphaLib.alpha_one : (1 : Nat) = 1",
+                    "module": "Tengoku.AlphaLib.Basic",
+                    "via": "equal",
+                    "toolchain": new_tc,
+                    "source_url": f"https://github.com/example/alpha/blob/{old_c}/Basic.lean#L1",
+                }
+            )
+            + "\n",
+        )
+        _write(
+            auth, "data/intake/alpha-lib/report.json", json.dumps({"theorems": 1, "gate2_unjudged": [], "bundle_sha256": "b" * 64}) + "\n"
+        )
+        _write(auth, "Tengoku/All.lean", "import Tengoku\nimport Tengoku.EquationalTheories\nimport Tengoku.AlphaLib\n")
+        _write(
+            auth,
+            f"data/evolution/{bump_id}/graduation.json",
+            json.dumps(
+                {
+                    "schema": 1,
+                    "bump_id": bump_id,
+                    "evolution_branch": "evolution",
+                    "target_toolchain": new_tc,
+                    "digest": hashlib.sha256(b"g").hexdigest(),
+                }
+            )
+            + "\n",
+        )
+        _git(auth, "add", "-A")
+        prom_tree = _git(auth, "write-tree").strip()
+        promote_sha = _run_cmd(
+            ["git", "commit-tree", prom_tree, "-p", main_tip], cwd=auth, inp="promote\n\nSigned-off-by: C <c@t>\n"
+        ).stdout.strip()
+        _git(auth, "update-ref", "refs/heads/evo-promote", promote_sha)
+        _git(auth, "push", "-q", "origin", "refs/heads/evo-promote:refs/heads/evo-promote")
+
+        # Negative promote removing NOTICE Copyright
+        _git(auth, "checkout", "-q", "-B", "evo-bad-notice", promote_sha)
+        _write(auth, "NOTICE", "Apache-2.0\n")
+        bad_notice_sha = _commit(auth, "drop notice copyright")
+        _git(auth, "push", "-q", "origin", "refs/heads/evo-bad-notice:refs/heads/evo-bad-notice")
+
+        def _pclone(name: str, b_sha: str, h_sha: str) -> Path:
+            dest = work / name
+            dest.mkdir()
+            _git(dest, "init", "-q")
+            _git(dest, "remote", "add", "origin", origin.as_uri())
+            _git(dest, "fetch", "-q", "--no-tags", "--filter=blob:none", "origin", b_sha, h_sha)
+            _git(dest, "checkout", "-q", "--detach", b_sha)
+            return dest
+
+        c1 = _pclone("c1", evo_base, sync_sha)
+        _git(c1, "fetch", "-q", "--no-tags", "--filter=blob:none", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        s1_cls = _gate(c1, "classify.py", [evo_base, sync_sha], {"PR_BASE_REF": "evolution"})
+        s1_ec = _gate(c1, "evolution_check.py", [evo_base, sync_sha], {"PR_BASE_REF": "evolution"})
+        s1_lint = _gate(c1, "lint_banked.py", [evo_base, sync_sha], {"PR_BASE_REF": "evolution"})
+        out["evolution_sync_pass"] = _verdict(
+            s1_cls.returncode == 0 and "class=evolution-sync" in s1_cls.stdout and s1_ec.returncode == 0 and s1_lint.returncode == 0
+        )
+
+        c2 = _pclone("c2", sync_sha, seed_sha)
+        s2_cls = _gate(c2, "classify.py", [sync_sha, seed_sha], {"PR_BASE_REF": "evolution"})
+        out["evolution_seed_classify"] = _verdict(s2_cls.returncode == 0 and "class=evolution-seed" in s2_cls.stdout)
+
+        s2_imp = _gate(c2, "imports_resolve.py", [sync_sha, seed_sha])
+        out["imports_resolve_partial_clone"] = _verdict(
+            s2_imp.returncode == 0 and "::warning::" not in s2_imp.stderr and "bad revision" not in s2_imp.stderr
+        )
+
+        s2_lint = _gate(c2, "lint_banked.py", [sync_sha, seed_sha], {"PR_BASE_REF": "evolution", "TENGOKU_INTAKE_LINT": "proposed"})
+        out["lint_banked_seed_pass"] = _verdict(s2_lint.returncode == 0)
+
+        s2_bt = _gate(
+            c2,
+            "autotag.py",
+            ["plan", sync_sha, seed_sha, "tengoku-intake[bot]"],
+            {"PR_BASE_REF": "evolution", "TENGOKU_ISNAD_REQUIRED": "1"},
+        )
+        s2_bt_doc = json.loads(s2_bt.stdout) if s2_bt.returncode == 0 and s2_bt.stdout.strip() else {}
+        out["born_tagged_evolution_skip"] = _verdict(s2_bt.returncode == 0 and s2_bt_doc.get("lane") == "" and not s2_bt_doc.get("refused"))
+
+        c4 = _pclone("c4", main_tip, promote_sha)
+        s4_cls = _gate(c4, "classify.py", [main_tip, promote_sha], {"PR_BASE_REF": "main"})
+        out["evolution_promote_classify"] = _verdict(s4_cls.returncode == 0 and "class=evolution-promote" in s4_cls.stdout)
+
+        s4_cred = _gate(c4, "credits.py", [main_tip, promote_sha, "--evolution-promote"])
+        out["credits_promote_pass"] = _verdict(s4_cred.returncode == 0)
+
+        _git(c4, "fetch", "-q", "--no-tags", "--filter=blob:none", "origin", bad_notice_sha)
+        s4_cred_neg = _gate(c4, "credits.py", [main_tip, bad_notice_sha, "--evolution-promote"])
+        out["credits_promote_notice_fail"] = _verdict(s4_cred_neg.returncode == 0)
+
+        s4_lint = _gate(c4, "lint_banked.py", [main_tip, promote_sha], {"PR_BASE_REF": "main", "TENGOKU_INTAKE_LINT": "proposed"})
+        out["lint_banked_promote_pass"] = _verdict(s4_lint.returncode == 0)
+
+    return out
+
+
 def run_all(tengoku_root: Path, bookkeeper_bin: Path | None = None) -> dict:
     obs: dict = {}
     if (tengoku_root / "scripts" / "ci" / "classify.py").is_file():
@@ -538,6 +840,9 @@ def run_all(tengoku_root: Path, bookkeeper_bin: Path | None = None) -> dict:
     sc = exercise_splitcheck(tengoku_root, bookkeeper_bin=bookkeeper_bin)
     if sc is not None:
         obs["splitcheck_cases"] = sc
+    evo = exercise_evolution(tengoku_root)
+    if evo is not None:
+        obs["evolution_cases"] = evo
     return obs
 
 
